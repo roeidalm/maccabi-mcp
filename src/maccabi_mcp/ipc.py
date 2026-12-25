@@ -9,7 +9,19 @@ from pathlib import Path
 PATH = Path(os.environ.get("MACCABI_RUN_DIR", Path.home() / ".local" / "state" / "maccabi-mcp"))
 MAX_PACKET = 256 * 1024
 OWNER = frozenset(
-    {"login", "otp", "wait", "profile", "bind", "logout", "review", "approve", "discard"}
+    {
+        "status",
+        "vault_check",
+        "login",
+        "otp",
+        "wait",
+        "profile",
+        "bind",
+        "logout",
+        "review",
+        "approve",
+        "discard",
+    }
 )
 TOOLS = frozenset(
     {"status", "outcome", "labs", "appointments", "slots", "record", "book", "cancel", "message"}

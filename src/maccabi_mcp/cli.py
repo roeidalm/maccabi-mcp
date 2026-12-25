@@ -50,10 +50,25 @@ async def owner(op, **params):
 
 
 async def login(args):
+    current = await owner("status")
+    if (
+        current["status"] == "profile_review_required"
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    ):
+        return await authorize()
+    if current["status"] != "login_required":
+        show(current)
+        return int(current["status"] != "connected")
     if args.method == "sms" and not sys.stdin.isatty():
         raise ValueError("SMS requires a terminal.")
-    state = await owner("login", ident=read_id(args), method=args.method)
+    use_vault = args.vault or (
+        current.get("vault_configured") and not args.stdin_id and not args.op_item
+    )
+    state = await owner("login", ident=None if use_vault else read_id(args), method=args.method)
     show(state)
+    if state["status"] == "connected":
+        return 0
     if state["status"] == "otp_required":
         state = await owner("otp", code=getpass("Maccabi one-time code (hidden): ").strip())
         if state["status"] != "verifying":
@@ -81,7 +96,7 @@ async def authorize():
     binding = data.pop("binding")
     show(data)
     answer = input(
-        "Is this YOUR profile? Type ALLOW to give your private agent access for up to 10 minutes: "
+        "Is this YOUR profile? Type ALLOW to allow private access until sign-out or 10 minutes of inactivity: "
     )
     state = await owner("bind", binding=binding) if answer == "ALLOW" else await owner("logout")
     show(state)
@@ -113,6 +128,10 @@ async def control(args):
         await run_service(Portal())
     elif args.command == "login":
         return await login(args)
+    elif args.command == "vault-check":
+        state = await owner("vault_check")
+        show(state)
+        return int(state["status"] != "vault_ready")
     elif args.command == "authorize":
         return await authorize()
     elif args.command == "review":
@@ -125,12 +144,24 @@ async def control(args):
 def main():
     parser = argparse.ArgumentParser(description="Single-owner Maccabi MCP")
     commands = parser.add_subparsers(dest="command")
-    for name in ("serve", "public", "service", "authorize", "review", "logout", "status"):
+    for name in (
+        "serve",
+        "public",
+        "service",
+        "vault-check",
+        "authorize",
+        "review",
+        "logout",
+        "status",
+    ):
         commands.add_parser(name)
     auth = commands.add_parser("login")
     auth.add_argument("--method", choices=["push", "sms", "browser"], default="push")
     source = auth.add_mutually_exclusive_group()
     source.add_argument("--stdin-id", action="store_true")
+    source.add_argument(
+        "--vault", action="store_true", help="Require the service's dedicated 1Password vault"
+    )
     source.add_argument("--op-item", help="Local 1Password login item title or ID")
     args = parser.parse_args()
     # Prevent Playwright protocol debugging that could log inputs or medical data.

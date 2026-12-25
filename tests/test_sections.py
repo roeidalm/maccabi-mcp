@@ -135,7 +135,9 @@ async def test_login_boundary_profile_review_and_mismatch(page):
         <select id='member'><option>Example A</option><option>Example B</option></select></header>
     """)
     assert (await p.dispatch("wait", {}))["status"] == "profile_review_required"
-    assert (await p.dispatch("labs", {}))["status"] == "login_required"
+    blocked = await p.dispatch("labs", {})
+    assert blocked["status"] == "profile_review_required"
+    assert set(blocked) == {"status", "instruction", "pending"}
     review = await p.dispatch("profile", {})
     assert review["profile"] == "Example A"
     assert (await p.dispatch("bind", {"binding": review["binding"]}))["status"] == "connected"
@@ -150,3 +152,46 @@ async def test_reject_lookalike_login_origin(page):
         await portal.require_login_page(page)
     await page.goto("https://mac.maccabi4u.co.il/login")
     await portal.require_login_page(page)
+
+
+async def test_active_browser_reused_across_reads_until_site_logout(page, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(portal, "monotonic", lambda: now[0])
+    header = '<header><button aria-label="הצג פרטים של">Example</button></header>'
+    page_html = header + '<a href="/synthetic">תוצאות בדיקות</a>'
+    labs = (
+        header
+        + """
+        <main><h1>תוצאות בדיקות</h1>
+        <table><tr><th>שם הבדיקה</th><th>תאריך</th></tr>
+        <tr><td>B12</td><td>12/01/2024</td></tr></table></main>"""
+    )
+    visits = []
+
+    async def respond(route):
+        visits.append(route.request.url)
+        markup = page_html if route.request.url == portal.HOME else labs
+        await route.fulfill(content_type="text/html; charset=utf-8", body=markup)
+
+    await page.route("**/*", respond)
+    await page.goto(portal.HOME)
+    p = portal.Portal()
+    p.page = page
+    p.deadline = now[0] + 180
+    assert (await p.dispatch("wait", {}))["status"] == "profile_review_required"
+    profile = await p.dispatch("profile", {})
+    assert profile["profile"] == "Example"
+    assert (await p.dispatch("bind", {"binding": profile["binding"]}))["status"] == "connected"
+
+    for _ in range(2):
+        now[0] += 480
+        before = len(visits)
+        state = await p.dispatch("status", {})
+        assert state["local_idle_seconds_remaining"] == 120 and len(visits) == before
+        result = await p.dispatch("labs", {"query": "B12"})
+        assert result["latest"]["date"] == "2024-01-12"
+        assert p.page is page
+    await page.goto("https://mac.maccabi4u.co.il/login")
+    result = await p.dispatch("labs", {"query": "B12"})
+    assert result["status"] == "login_required" and "latest" not in result
+    assert p.page is None and not p.profile

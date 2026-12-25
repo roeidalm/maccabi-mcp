@@ -1,0 +1,52 @@
+#!/bin/bash
+# Run once on a private Linux host. No secrets in argv, shared settings or history.
+set -euo pipefail
+umask 077
+if [[ $EUID != 0 || ! -t 0 || ! -t 1 ]]; then
+    echo 'Run this command as administrator in a private terminal.' >&2
+    exit 1
+fi
+test -x /usr/bin/op || { echo 'Install the 1Password CLI in /usr/bin/op.' >&2; exit 1; }
+command -v systemd-creds >/dev/null
+command -v systemd-ask-password >/dev/null
+base=/etc/maccabi-mcp
+dropin=/etc/systemd/system/maccabi-mcp.service.d
+credential="$base/maccabi-op-token.cred"
+config="$dropin/1password.conf"
+if [[ -e "$credential" || -e "$config" ]]; then
+    echo 'Configuration already exists. See the rotation instructions in docs/vault.md.' >&2
+    exit 1
+fi
+echo 'Use a read-only service account for a dedicated vault with one username field.'
+echo 'This will restart the service and close the current portal session.'
+read -r -p 'Vault name [Maccabi-MCP]: ' vault
+read -r -p 'Login item name [Maccabi]: ' item
+vault=${vault:-Maccabi-MCP}
+item=${item:-Maccabi}
+for name in "$vault" "$item"; do
+    if [[ ! "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+        echo 'Use a simple ASCII name or the 1Password ID instead.' >&2
+        exit 1
+    fi
+done
+install -d -m 0700 "$base"
+install -d -m 0755 "$dropin"
+work=$(mktemp -d "$base/setup.XXXXXXXX")
+trap 'rm -f "$work/token" "$work/config"; rmdir "$work"' EXIT
+systemd-ask-password --echo=no --timeout=120 '1Password service account token:' |
+    systemd-creds encrypt --name=maccabi-op-token - "$work/token"
+printf '[Service]\nLoadCredentialEncrypted=maccabi-op-token:%s\nEnvironment=MACCABI_OP_USERNAME_REF=op://%s/%s/username\n' \
+    "$credential" "$vault" "$item" > "$work/config"
+install -m 0600 "$work/token" "$credential"
+install -m 0600 "$work/config" "$config"
+systemctl daemon-reload
+systemctl restart maccabi-mcp.service
+for _ in {1..30}; do
+    if [[ -S /run/maccabi-mcp/owner.sock ]]; then
+        /usr/local/bin/maccabi-mcp vault-check
+        exit 0
+    fi
+    sleep 0.5
+done
+echo 'Check service availability and run maccabi-mcp vault-check.' >&2
+exit 1

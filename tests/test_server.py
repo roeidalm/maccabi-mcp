@@ -30,9 +30,10 @@ async def test_no_authorization_or_general_browser_tools():
         "prepare_cancellation",
         "action_status",
     }
-    assert {t.name for t in await create_server(public_only=True).list_tools()} == {
-        "search_doctors"
-    }
+    public = create_server(public_only=True)
+    assert {t.name for t in await public.list_tools()} == {"search_doctors"}
+    assert "session_status" not in public.instructions
+    assert "1Password" not in public.instructions
     for name, tool in tools.items():
         assert tool.annotations.readOnlyHint is not name.startswith("prepare_")
         assert tool.outputSchema["type"] == "object"

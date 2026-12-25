@@ -14,9 +14,11 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import Error, Page, async_playwright
 
-from . import actions
+from . import actions, vault
 from .labs import search_labs
 
+# Local inactivity budget only. No request is ever made to keep a portal session alive.
+IDLE_SECONDS = 10 * 60
 HOME = "https://online.maccabi4u.co.il/"
 AUTH = "mac.maccabi4u.co.il"
 PORTAL = "online.maccabi4u.co.il"
@@ -260,7 +262,7 @@ class Portal:
             self.playwright = None
 
     async def expire(self):
-        if (self.playwright and monotonic() >= self.deadline) or (
+        if ((self.playwright or self.active or self.page) and monotonic() >= self.deadline) or (
             self.page and self.page.is_closed()
         ):
             await self.close()
@@ -279,7 +281,14 @@ class Portal:
             else None
         )
         self.browser = await self.playwright.chromium.launch(
-            channel=channel, headless=method != "browser", chromium_sandbox=True
+            channel=channel,
+            headless=method != "browser",
+            chromium_sandbox=True,
+            env={
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith(("OP_", "MACCABI_OP_")) and key != "CREDENTIALS_DIRECTORY"
+            },
         )
         page = self.page = await self.browser.new_page(
             locale="he-IL",
@@ -332,23 +341,82 @@ class Portal:
     async def verify(self):
         return bool(self.page and self.profile and await active_profile(self.page) == self.profile)
 
+    def session_info(self) -> dict:
+        if self.active:
+            return {
+                "status": "connected",
+                "pending": bool(self.pending),
+                "local_idle_seconds_remaining": max(0, int(self.deadline - monotonic())),
+                "instruction": "Reuse this session. Maccabi may sign out sooner.",
+            }
+        if self.binding:
+            return {
+                "status": "profile_review_required",
+                "pending": False,
+                "instruction": "Owner must check the profile in the private terminal.",
+            }
+        if self.page:
+            return {
+                "status": "login_in_progress",
+                "pending": False,
+                "instruction": "Wait for the owner. Do not start another login.",
+            }
+        ready = vault.configured()
+        return {
+            "status": "login_required",
+            "pending": False,
+            "vault_configured": ready,
+            "instruction": (
+                "Ask the owner to run maccabi-mcp login --method push in a private terminal. "
+                + (
+                    "The service retrieves the identifier from its 1Password vault. "
+                    if ready
+                    else "For headless identification, configure a dedicated read-only 1Password vault on the host. "
+                )
+                + "Never ask for or store an ID, code, password, cookie or token in chat."
+            ),
+        }
+
     async def wait_for_profile(self):
         if not self.page or self.active:
             return {"status": "no_login_pending"}
-        with suppress(Error):
-            await self.page.wait_for_url(
-                lambda url: urlsplit(url).hostname == PORTAL,
-                timeout=85000,
-                wait_until="domcontentloaded",
-            )
-            await settle(self.page)
-            self.profile = await active_profile(self.page)
-        if not self.profile:
+        if self.binding:
+            return {"status": "profile_review_required"}
+        # A redirect can return to the portal before the profile selector renders.
+        # Observe the existing page only; never reload it or resend a challenge.
+        stop = min(monotonic() + 90, self.deadline)
+        saw_portal = False
+        while monotonic() < stop and not self.page.is_closed():
+            if on_host(self.page, PORTAL):
+                saw_portal = True
+                with suppress(Error):
+                    self.profile = await active_profile(self.page)
+                if self.profile and monotonic() < stop:
+                    self.binding = secrets.token_hex(16)
+                    self.deadline = monotonic() + 120
+                    return {"status": "profile_review_required"}
+            await asyncio.sleep(0.5)
+        await self.close()
+        return {"status": "profile_not_recognized" if saw_portal else "login_timed_out"}
+
+    async def start_login(self, ident: str | None, method: str):
+        # Called under the service lock. A second CLI may have completed login
+        # between the CLI preflight and this request.
+        if self.active or self.page:
+            return self.session_info()
+        if ident is None:
+            try:
+                ident = await vault.read_identifier()
+            except vault.VaultUnavailable:
+                return {
+                    "status": "vault_unavailable",
+                    "instruction": "Check the service credential and dedicated 1Password login item.",
+                }
+        try:
+            return await self.login(ident, method)
+        except (Error, PortalError, asyncio.CancelledError):
             await self.close()
-            return {"status": "login_or_profile_check_failed"}
-        self.binding = secrets.token_hex(16)
-        self.deadline = monotonic() + 120
-        return {"status": "profile_review_required"}
+            raise
 
     async def screen(self, section):
         if section not in SECTIONS:
@@ -431,12 +499,16 @@ class Portal:
             if op == "logout":
                 await self.close()
                 return {"status": "closed"}
-            if op == "login":
+            if op == "vault_check":
                 try:
-                    return await self.login(**params)
-                except (Error, PortalError, asyncio.CancelledError):
-                    await self.close()
-                    raise
+                    await vault.read_identifier()
+                except vault.VaultUnavailable:
+                    return {"status": "vault_unavailable"}
+                return {"status": "vault_ready"}
+            if self.active and (not await self.verify() or monotonic() >= self.deadline):
+                await self.close()
+            if op == "login":
+                return await self.start_login(**params)
             if op == "otp":
                 return await self.otp(**params)
             if op == "wait":
@@ -450,15 +522,10 @@ class Portal:
                     return {"status": "profile_changed"}
                 self.binding = None
                 self.active = True
-                self.deadline = monotonic() + 600
-                return {"status": "connected"}
-            if self.active and (not await self.verify() or monotonic() >= self.deadline):
-                await self.close()
+                self.deadline = monotonic() + IDLE_SECONDS
+                return self.session_info()
             if op == "status":
-                return {
-                    "status": "connected" if self.active else "login_required",
-                    "pending": bool(self.pending),
-                }
+                return self.session_info()
             if op == "outcome":
                 if self.pending and params.get("review_id") == self.pending[0]:
                     return {"status": "pending_owner_review"}
@@ -466,7 +533,7 @@ class Portal:
                     return self.last[1]
                 return {"status": "unknown"}
             if not self.active:
-                return {"status": "login_required", "instruction": "Owner must log in outside MCP."}
+                return self.session_info()
             if op in {"discard", "review", "approve"}:
                 if not self.pending:
                     return {"status": "no_pending_review"}
@@ -489,12 +556,31 @@ class Portal:
                 return self.last[1]
             if self.pending:
                 return {"status": "review_in_progress"}
-            return await self.private(op, params)
+            result = await self.private(op, params)
+            # The expiry task shares our lock. Never return data from a request
+            # that ran past the deadline, even if the tab still looks signed in.
+            if monotonic() >= self.deadline:
+                await self.close()
+                return self.session_info()
+            if result.get("status") in {
+                None,
+                "ok",
+                "no_match",
+                "no_matching_visible_rows",
+                "pending_owner_review",
+            }:
+                self.deadline = monotonic() + IDLE_SECONDS
+            return result
         except PortalError as e:
+            if str(e) in {"profile_unverified", "login_or_profile_check_required"}:
+                await self.close()
+                return self.session_info()
             return {"status": str(e)}
         except actions.ActionError as e:
             return {"status": "action_not_confirmed", "reason": str(e)}
         except ValueError:
             return {"status": "invalid_input"}
         except Error:
+            if self.active:
+                await self.close()
             return {"status": "portal_unavailable", "instruction": "Check the portal manually."}
