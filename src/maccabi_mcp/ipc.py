@@ -12,6 +12,7 @@ OWNER = frozenset(
     {
         "status",
         "vault_check",
+        "sync",
         "login",
         "otp",
         "wait",
@@ -24,7 +25,19 @@ OWNER = frozenset(
     }
 )
 TOOLS = frozenset(
-    {"status", "outcome", "labs", "appointments", "slots", "record", "book", "cancel", "message"}
+    {
+        "status",
+        "archive_status",
+        "sync",
+        "outcome",
+        "labs",
+        "appointments",
+        "slots",
+        "record",
+        "book",
+        "cancel",
+        "message",
+    }
 )
 
 
@@ -69,6 +82,36 @@ async def request(op: str, *, owner: bool = False, **params) -> dict:
             "status": "service_unavailable",
             "instruction": "Owner should check the local service. Do not retry any action.",
         }
+
+
+async def synchronize(section="all", *, owner=False) -> dict:
+    """One serialized request per section. Save progress if the session ends early."""
+    from .collector import SECTIONS
+
+    if section != "all" and section not in SECTIONS:
+        return {"status": "unsupported_section"}
+    targets = SECTIONS if section == "all" else (section,)
+    results = {}
+    for name in targets:
+        outcome = await request("sync", owner=owner, section=name)
+        state = outcome["status"]
+        if state not in {"ok", "limited", "unreadable", "read_failed"}:
+            return {
+                "status": state,
+                "stopped_at": name,
+                "sections": results,
+                "remaining": list(targets[len(results) :]),
+                "instruction": outcome.get("instruction"),
+            }
+        results[name] = outcome
+    count = sum(r["status"] in {"ok", "limited"} for r in results.values())
+    complete = all(r["status"] == "ok" for r in results.values())
+    return {
+        "status": "ok" if complete else "partial" if count else "no_updates",
+        "updated": count,
+        "sections": results,
+        "coverage": "Only recognized, visible rows. This cannot certify a complete chart.",
+    }
 
 
 async def run_service(portal) -> None:

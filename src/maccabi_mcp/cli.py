@@ -12,7 +12,7 @@ import sys
 import unicodedata
 from getpass import getpass
 
-from .ipc import request, run_service
+from .ipc import request, run_service, synchronize
 
 
 def show(result):
@@ -94,6 +94,10 @@ async def authorize():
         show(data)
         return 1
     binding = data.pop("binding")
+    if data.pop("archive_enabled", False):
+        print(
+            "Sync saves encrypted records. Authorized private clients can read saved records after logout."
+        )
     show(data)
     answer = input(
         "Is this YOUR profile? Type ALLOW to allow private access until sign-out or 10 minutes of inactivity: "
@@ -127,7 +131,16 @@ async def control(args):
 
         await run_service(Portal())
     elif args.command == "login":
-        return await login(args)
+        code = await login(args)
+        if code or not args.sync:
+            return code
+        return await run_sync("all")
+    elif args.command == "sync":
+        return await run_sync(args.section)
+    elif args.command == "archive-status":
+        state = await request("archive_status")
+        show(state)
+        return int(state["status"] not in {"empty", "ready"})
     elif args.command == "vault-check":
         state = await owner("vault_check")
         show(state)
@@ -141,6 +154,12 @@ async def control(args):
     return 0
 
 
+async def run_sync(section):
+    result = await synchronize(section, owner=True)
+    show(result)
+    return 0 if result["status"] == "ok" else 2 if result["status"] == "partial" else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description="Single-owner Maccabi MCP")
     commands = parser.add_subparsers(dest="command")
@@ -149,13 +168,17 @@ def main():
         "public",
         "service",
         "vault-check",
+        "archive-status",
         "authorize",
         "review",
         "logout",
         "status",
     ):
         commands.add_parser(name)
+    sync = commands.add_parser("sync")
+    sync.add_argument("--section", default="all", help="One medical section or all")
     auth = commands.add_parser("login")
+    auth.add_argument("--sync", action="store_true", help="Sync supported sections after approval")
     auth.add_argument("--method", choices=["push", "sms", "browser"], default="push")
     source = auth.add_mutually_exclusive_group()
     source.add_argument("--stdin-id", action="store_true")

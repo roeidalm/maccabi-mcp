@@ -433,6 +433,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
+    { name = "cryptography" },
     { name = "httpx" },
     { name = "mcp" },
     { name = "playwright" },
@@ -448,6 +449,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.13,<5" },
+    { name = "cryptography", specifier = ">=46,<52" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "mcp", specifier = ">=1.20,<2" },
     { name = "playwright", specifier = ">=1.55,<2" },

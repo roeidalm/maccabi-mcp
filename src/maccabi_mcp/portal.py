@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import Error, Page, async_playwright
 
-from . import actions, vault
+from . import actions, archive, collector, records, vault
 from .labs import search_labs
 
 # Local inactivity budget only. No request is ever made to keep a portal session alive.
@@ -245,11 +245,12 @@ class Portal:
         self.pending = None
         self.last = None
         self.deadline = 0
-        self.profile = self.binding = None
+        self.profile = self.binding = self.account = None
         self.active = False
 
     async def close(self):
         self.active = False
+        self.account = None
         self.profile = self.binding = self.pending = self.last = self.page = None
         self.deadline = 0
         if self.browser:
@@ -274,6 +275,7 @@ class Portal:
         if not re.fullmatch("[0-9]{9}", ident) or method not in {"push", "sms", "browser"}:
             return {"status": "invalid_login_input"}
         await self.close()
+        self.account = records.account_binding(ident)
         self.playwright = await async_playwright().start()
         channel = os.getenv("MACCABI_BROWSER_CHANNEL") or (
             "chrome"
@@ -287,7 +289,8 @@ class Portal:
             env={
                 key: value
                 for key, value in os.environ.items()
-                if not key.startswith(("OP_", "MACCABI_OP_")) and key != "CREDENTIALS_DIRECTORY"
+                if not key.startswith(("OP_", "MACCABI_OP_", "MACCABI_ARCHIVE_"))
+                and key != "CREDENTIALS_DIRECTORY"
             },
         )
         page = self.page = await self.browser.new_page(
@@ -493,9 +496,44 @@ class Portal:
             }
         return result
 
+    async def sync(self, section):
+        """Commit one section only after rechecking the same account and page."""
+        if section not in collector.SECTIONS:
+            return {"status": "unsupported_section"}
+        if not archive.configured():
+            return {"status": "archive_disabled"}
+        data = records.check_profile(self.account, self.profile)
+        try:
+            async with asyncio.timeout(110):
+                result = await collector.collect(self, section)
+                if not self.active or not await self.verify() or monotonic() >= self.deadline:
+                    raise PortalError("profile_unverified")
+        except PortalError as exc:
+            if str(exc) in {"profile_unverified", "login_or_profile_check_required"}:
+                await self.close()
+                return records.note_failure(data, section, "login_required")
+            return records.note_failure(data, section, "unreadable")
+        except (TimeoutError, Error, actions.ActionError):
+            return records.note_failure(data, section, "read_failed")
+        outcome = records.store(data, section, result)
+        if outcome["status"] in {"ok", "limited"}:
+            self.deadline = monotonic() + IDLE_SECONDS
+        return outcome
+
     async def dispatch(self, op, params):
         await self.expire()
         try:
+            if op == "archive_status":
+                return records.status()
+            if op in {"labs", "record", "appointments"}:
+                params = params.copy()
+                source = params.pop("source", "auto")
+                if source == "archive" or (source == "auto" and archive.configured()):
+                    return records.query(op, params)
+                if source not in {"portal", "auto"}:
+                    return {"status": "invalid_input"}
+                if op == "record" and (params.pop("offset", 0) or params.pop("history", False)):
+                    return {"status": "archive_only_option"}
             if op == "logout":
                 await self.close()
                 return {"status": "closed"}
@@ -517,9 +555,16 @@ class Portal:
                 if not self.binding or self.active or not await self.verify():
                     return {"status": "profile_not_available"}
                 if op == "profile":
-                    return {"status": "profile", "profile": self.profile, "binding": self.binding}
+                    return {
+                        "status": "profile",
+                        "profile": self.profile,
+                        "binding": self.binding,
+                        "archive_enabled": archive.configured(),
+                    }
                 if not secrets.compare_digest(self.binding, params["binding"]):
                     return {"status": "profile_changed"}
+                if archive.configured():
+                    records.check_profile(self.account, self.profile)
                 self.binding = None
                 self.active = True
                 self.deadline = monotonic() + IDLE_SECONDS
@@ -556,6 +601,8 @@ class Portal:
                 return self.last[1]
             if self.pending:
                 return {"status": "review_in_progress"}
+            if op == "sync":
+                return await self.sync(params.get("section"))
             result = await self.private(op, params)
             # The expiry task shares our lock. Never return data from a request
             # that ran past the deadline, even if the tab still looks signed in.
@@ -571,6 +618,14 @@ class Portal:
             }:
                 self.deadline = monotonic() + IDLE_SECONDS
             return result
+        except records.OwnerMismatch:
+            await self.close()
+            return {"status": "archive_owner_mismatch"}
+        except archive.ArchiveError:
+            return {
+                "status": "archive_unavailable",
+                "instruction": "Check storage and original key. Do not reset either.",
+            }
         except PortalError as e:
             if str(e) in {"profile_unverified", "login_or_profile_check_required"}:
                 await self.close()

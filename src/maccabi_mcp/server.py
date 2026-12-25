@@ -10,7 +10,7 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from .ipc import request
+from .ipc import request, synchronize
 from .labs import search_labs
 
 Visit = Literal["במרפאה", "וידאו", "טלפוני"]
@@ -29,6 +29,10 @@ Section = Literal[
     "allergies",
 ]
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
+SYNC = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
+)
+Source = Literal["auto", "archive", "portal"]
 PREPARE = ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
 )
@@ -39,7 +43,10 @@ def create_server(*, public_only: bool = False) -> FastMCP:
         "Only public directory searches are available."
         if public_only
         else (
-            "Before a private portal task check session_status once. Reuse connected sessions "
+            "For private questions use auto source first. Saved records stay accessible offline. "
+            "Report the section's sync time, limitations and failed attempts. Never assume saved "
+            "records reflect current status. Only refresh on explicit request using sync_records. "
+            "Before live access check session_status once. Reuse connected sessions "
             "across clients. Do not poll, send keepalives or start a repeated login. "
             "If login is required, direct the owner to the private login console. For automation "
             "the service can read the ID from its own dedicated read-only 1Password vault. "
@@ -80,9 +87,22 @@ def create_server(*, public_only: bool = False) -> FastMCP:
 
     @mcp.tool(annotations=READ)
     async def session_status() -> dict[str, Any]:
-        """Check local session state, idle allowance and pending review without extending access.
+        """Check live portal state. Saved records remain readable when signed out.
         The website can expire earlier. Never poll this tool or ask for credentials."""
         return await request("status")
+
+    @mcp.tool(annotations=READ)
+    async def archive_status() -> dict[str, Any]:
+        """Check each saved section's last successful sync and latest attempt without signing in."""
+        return await request("archive_status")
+
+    @mcp.tool(annotations=SYNC)
+    async def sync_records(section: Section | Literal["all", "labs"] = "all") -> dict[str, Any]:
+        """Only on user request, refresh saved records from a verified live session.
+        Saves readable sections independently in the encrypted archive. May take minutes.
+        Does not log in, send messages, book visits or delete records. Check per-section coverage.
+        """
+        return await synchronize(section)
 
     @mcp.tool(annotations=READ)
     async def find_lab_results(
@@ -91,11 +111,12 @@ def create_server(*, public_only: bool = False) -> FastMCP:
         date_to: str | None = None,
         limit: int = 10,
         include_values: bool = False,
-        source: Literal["portal", "file"] = "portal",
+        source: Literal["auto", "archive", "portal", "file"] = "auto",
     ) -> dict[str, Any]:
         """Find the most recent visible blood or other lab test by Hebrew/English name.
         Dates are inclusive YYYY-MM-DD. Request values only when asked. No medical interpretation.
-        Portal coverage may be partial. File mode is a separate owner-configured export.
+        Auto uses saved observations if configured, otherwise the portal. File is a separate export.
+        Use last_seen_at and snapshot.synced_at to distinguish past observations from live data.
         """
         params = {
             "query": query,
@@ -112,19 +133,35 @@ def create_server(*, public_only: bool = False) -> FastMCP:
                 return search_labs(file=Path(path), **params)
             except Exception:  # noqa: BLE001 - never expose inputs in diagnostics
                 return {"status": "invalid_file_or_query"}
-        return await request("labs", **params)
+        return await request("labs", source=source, **params)
 
     @mcp.tool(annotations=READ)
-    async def read_record(section: Section, contains: str = "", limit: int = 10) -> dict[str, Any]:
-        """Read a limited number of visible rows in one medical section.
-        Use contains to restrict results. May return only summaries. Never infer completeness.
+    async def read_record(
+        section: Section,
+        contains: str = "",
+        limit: int = 10,
+        source: Source = "auto",
+        history: bool = False,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Read one section, preferring the last saved view. Filter by contains.
+        Archive only: history includes older observations which may no longer apply. last_seen_at
+        aligns with rows. Pass next_offset to continue. Never infer completeness.
         """
-        return await request("record", section=section, contains=contains, limit=limit)
+        return await request(
+            "record",
+            section=section,
+            contains=contains,
+            limit=limit,
+            source=source,
+            history=history,
+            offset=offset,
+        )
 
     @mcp.tool(annotations=READ)
-    async def list_appointments() -> dict[str, Any]:
-        """List visible upcoming appointments for the active owner profile."""
-        return await request("appointments")
+    async def list_appointments(source: Source = "auto") -> dict[str, Any]:
+        """List appointments as of the last sync when configured. Confirm changes live."""
+        return await request("appointments", source=source)
 
     @mcp.tool(annotations=READ)
     async def list_slots(doctor: str, visit_type: Visit = "במרפאה") -> dict[str, Any]:

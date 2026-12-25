@@ -1,0 +1,63 @@
+#!/bin/bash
+# Opt in once on a dedicated Linux host. Restarting closes any active portal session.
+set -euo pipefail
+umask 077
+ulimit -c 0
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# runuser must be able to return to the working directory after dropping privileges.
+cd /
+
+fail() { echo "$1" >&2; exit 1; }
+[[ $EUID == 0 ]] || fail 'Run this command as administrator.'
+command -v systemd-creds >/dev/null
+base=/etc/maccabi-mcp
+dropin=/etc/systemd/system/maccabi-mcp.service.d
+credential="$base/maccabi-archive-key.cred"
+config="$dropin/archive.conf"
+archive=/var/lib/maccabi-mcp/archive
+cli=/usr/local/bin/maccabi-mcp
+[[ -x $cli ]] || fail 'Install the service first.'
+[[ ! -L $base && ! -L $dropin ]] || fail 'Unexpected configuration directory.'
+install -d -o root -g root -m 0700 "$base"
+install -d -o root -g root -m 0755 "$dropin"
+exec 9<"$base"
+flock -n 9 || fail 'Another archive setup is running.'
+[[ ! -e $config && ! -L $config ]] || fail 'Archive configuration already exists. No changes made.'
+[[ ! -L $credential && ! -L $archive ]] || fail 'Unexpected archive or key path.'
+
+# The service owns the parent directory. Never write there as root.
+if [[ ! -e $archive ]]; then
+    runuser -u maccabi-mcp -- mkdir -m 0700 -- "$archive"
+fi
+[[ -d $archive && $(stat -c '%u:%a' "$archive") == "$(id -u maccabi-mcp):700" ]] ||
+    fail 'The archive directory must be private and owned by the service.'
+
+work=$(mktemp -d "$base/setup.XXXXXXXX")
+trap 'rm -f "$work/key" "$work/config"; rmdir "$work"' EXIT
+if [[ ! -e $credential ]]; then
+    occupied=$(runuser -u maccabi-mcp -- find "$archive" -mindepth 1 -maxdepth 1 -printf 1 -quit)
+    [[ -z $occupied ]] || fail 'Existing archive without a key. Restore the original credential.'
+    head -c 32 /dev/urandom |
+        systemd-creds encrypt --name=maccabi-archive-key - "$work/key"
+    chmod 0600 "$work/key"
+    # Publish atomically without replacing any existing key, even on concurrent setup.
+    ln -T "$work/key" "$credential"
+fi
+[[ -f $credential && $(stat -c '%u:%a' "$credential") == 0:600 ]] ||
+    fail 'Expected a private credential owned by root.'
+# A previous interrupted setup may have installed the key before the drop-in.
+bytes=$(systemd-creds decrypt --name=maccabi-archive-key --newline=no "$credential" - | wc -c)
+[[ $bytes -eq 32 ]] || fail 'Invalid archive credential. Restore the original key.'
+printf '[Service]\nLoadCredentialEncrypted=maccabi-archive-key:%s\nEnvironment=MACCABI_ARCHIVE_DIR=%s\n' \
+    "$credential" "$archive" > "$work/config"
+ln -T "$work/config" "$config"
+systemctl daemon-reload
+systemctl restart maccabi-mcp.service
+for _ in {1..30}; do
+    if [[ -S /run/maccabi-mcp/owner.sock ]]; then
+        "$cli" archive-status
+        exit 0
+    fi
+    sleep 0.5
+done
+fail 'Check service availability and run maccabi-mcp archive-status.'

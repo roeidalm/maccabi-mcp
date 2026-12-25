@@ -21,6 +21,8 @@ async def test_no_authorization_or_general_browser_tools():
     assert set(tools) == {
         "search_doctors",
         "session_status",
+        "archive_status",
+        "sync_records",
         "find_lab_results",
         "read_record",
         "list_appointments",
@@ -35,7 +37,9 @@ async def test_no_authorization_or_general_browser_tools():
     assert "session_status" not in public.instructions
     assert "1Password" not in public.instructions
     for name, tool in tools.items():
-        assert tool.annotations.readOnlyHint is not name.startswith("prepare_")
+        assert tool.annotations.readOnlyHint is not (
+            name.startswith("prepare_") or name == "sync_records"
+        )
         assert tool.outputSchema["type"] == "object"
         assert not set(tool.inputSchema["properties"]) & {"file", "url", "password", "otp", "token"}
 

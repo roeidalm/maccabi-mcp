@@ -20,6 +20,7 @@ python3 -m venv "$base/.venv"
 install -m 0644 src/maccabi_mcp/*.py "$base/src/maccabi_mcp/"
 install -m 0755 deploy/maccabi-mcp /usr/local/bin/maccabi-mcp
 install -m 0755 deploy/configure-vault /usr/local/sbin/maccabi-configure-vault
+install -m 0755 deploy/configure-archive /usr/local/sbin/maccabi-configure-archive
 install -m 0644 deploy/maccabi-mcp.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable maccabi-mcp.service

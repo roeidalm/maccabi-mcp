@@ -256,18 +256,32 @@ def _file_rows(path: Path) -> Iterator[dict]:
         ) from None
 
 
+def normalized_results(pages: list[str]) -> tuple[list[dict], int]:
+    """Keep explicitly labeled fields only. Never archive HTML, cookies or links."""
+    records, skipped = [], 0
+    for page in pages:
+        for row in _html_rows(page):
+            day = _iso_day(row.get("date", ""))
+            if day and row.get("name") and all(len(v) <= 256 for v in row.values()):
+                records.append({**row, "date": day})
+            else:
+                skipped += 1
+    return records, skipped
+
+
 def search_labs(
     query: str,
     *,
     pages: list[str] | None = None,
     file: Path | None = None,
+    stored: list[dict] | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
     limit: int = 10,
     include_values: bool = False,
 ) -> dict:
     """Search one person's visible pages OR configured file. Dates are inclusive."""
-    if pages is not None and file is not None:
+    if sum(x is not None for x in (pages, file, stored)) > 1:
         raise ValueError("Choose one lab source per search.")
     if not 1 <= limit <= 100:
         raise ValueError("Use a limit between 1 and 100.")
@@ -277,7 +291,10 @@ def search_labs(
     term = _key(_text(query))
     if not term or len(query) > 120:
         raise ValueError("Provide a test name up to 120 characters.")
-    if file is not None:
+    if stored is not None:
+        rows = iter(stored)
+        source = "encrypted_archive"
+    elif file is not None:
         rows = _file_rows(Path(file))
         source = "local_file"
     else:
@@ -295,6 +312,8 @@ def search_labs(
         if (start and day < start) or (end and day > end) or not _matches(term, name):
             continue
         match = {"date": day, "name": name, "source": source}
+        if stored is not None:
+            match["last_seen_at"] = row["last_seen_at"]
         if include_values:
             for key in ("value", "unit", "reference_range"):
                 match[key] = row.get(key) or None

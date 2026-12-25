@@ -5,6 +5,7 @@ description = "Unofficial single-user MCP tools for Maccabi Online"
 requires-python = ">=3.11"
 dependencies = [
     "beautifulsoup4>=4.13,<5",
+    "cryptography>=46,<52",
     "httpx>=0.28,<1",
     "mcp>=1.20,<2",
     "playwright>=1.55,<2",

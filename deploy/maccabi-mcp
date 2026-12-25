@@ -3,9 +3,9 @@
 set -eu
 umask 077
 case "${1:-serve}" in
-    serve|status) account=maccabi-reader ;;
+    serve|status|archive-status) account=maccabi-reader ;;
     public) account=maccabi-public ;;
-    login|authorize|review|logout|vault-check) account=maccabi-mcp ;;
+    login|authorize|review|logout|vault-check|sync) account=maccabi-mcp ;;
     *) echo "Unknown command" >&2; exit 2 ;;
 esac
 cd /opt/maccabi-mcp
