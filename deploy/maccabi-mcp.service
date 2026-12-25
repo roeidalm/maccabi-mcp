@@ -9,6 +9,7 @@ User=maccabi-mcp
 Group=maccabi-reader
 RuntimeDirectory=maccabi-mcp
 RuntimeDirectoryMode=0710
+EnvironmentFile=-/etc/default/maccabi-mcp
 Environment=MACCABI_RUN_DIR=/run/maccabi-mcp
 Environment=MACCABI_GROUP_ACCESS=1
 Environment=MACCABI_BROWSER_CHANNEL=chrome

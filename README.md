@@ -59,7 +59,7 @@ uv run --no-sync playwright install chromium
 
 ### מקורות נוספים ותפעול
 
-- [התקנה פרטית בענן וחיבור דפדפן אישי](docs/deploy.md)
+- [התקנה והרצה על שרת פרטי](docs/deploy.md)
 - [חיפוש בדיקות ותמיכה בייצוא אישי](docs/labs.md)
 - [תורים ופניות לרופא](docs/actions.md)
 - [הגנה על מידע וגבולות הגישה](SECURITY.md)

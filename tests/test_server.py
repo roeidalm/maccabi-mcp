@@ -39,6 +39,17 @@ async def test_no_authorization_or_general_browser_tools():
         assert not set(tool.inputSchema["properties"]) & {"file", "url", "password", "otp", "token"}
 
 
+@pytest.mark.parametrize("public_only", [True, False])
+async def test_directory_runs_without_owner_service(monkeypatch, tmp_path, public_only):
+    monkeypatch.setattr(ipc, "PATH", tmp_path / "missing")
+    search = AsyncMock(return_value={"status": "ok", "doctors": []})
+    monkeypatch.setattr("maccabi_mcp.directory.search_doctors", search)
+    server = create_server(public_only=public_only)
+    _, result = await server.call_tool("search_doctors", {"specialty": "משפחה", "limit": 2})
+    assert result == {"status": "ok", "doctors": []}
+    search.assert_awaited_once_with(name="", specialty="משפחה", city="", limit=2)
+
+
 async def test_stdio_end_to_end(tmp_path):
     path = tmp_path / "synthetic.csv"
     path.write_text("name,date,value\nB12,2024-01-02,200\nB12,2025-01-02,250\n")
@@ -62,7 +73,6 @@ async def test_stdio_end_to_end(tmp_path):
 async def daemon(monkeypatch):
     import tempfile
 
-    monkeypatch.delenv("MACCABI_DESKTOP", raising=False)
     monkeypatch.delenv("MACCABI_GROUP_ACCESS", raising=False)
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         monkeypatch.setattr(ipc, "PATH", Path(directory))
@@ -87,13 +97,14 @@ async def daemon(monkeypatch):
 
 
 async def test_socket_boundaries(daemon):
+    assert {p.name for p in ipc.PATH.iterdir() if p.is_socket()} == {"owner.sock", "tools.sock"}
     for op in ("labs", "record", "message", "book", "appointments"):
         assert (await ipc.request(op))["status"] == "login_required"
     assert (await ipc.request("approve"))["status"] == "unsupported"
     assert (await ipc.request("logout", owner=True))["status"] == "closed"
     for target, op in (
         ("tools.sock", "approve"),
-        ("directory.sock", "labs"),
+        ("owner.sock", "labs"),
         ("tools.sock", "login"),
     ):
         path = ipc.PATH / target
@@ -102,7 +113,7 @@ async def test_socket_boundaries(daemon):
         writer.write(ipc.encode({"op": op, "params": {}}))
         await writer.drain()
         reply = json.loads(await reader.readline())
-        assert reply["status"] in ("invalid_request", "directory_busy_or_invalid_request")
+        assert reply["status"] == "invalid_request"
         writer.close()
         await writer.wait_closed()
 

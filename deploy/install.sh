@@ -12,14 +12,12 @@ for account in maccabi-mcp maccabi-reader maccabi-public; do
     fi
     install -d -m 0700 -o "$account" -g "$account" "/var/lib/$account"
 done
-usermod -a -G maccabi-public maccabi-reader
 base=/opt/maccabi-mcp
 install -d -m 0755 "$base/src/maccabi_mcp"
 python3 -m venv "$base/.venv"
 "$base/.venv/bin/pip" install --disable-pip-version-check -q --require-hashes -r requirements.txt
 "$base/.venv/bin/pip" check
 install -m 0644 src/maccabi_mcp/*.py "$base/src/maccabi_mcp/"
-install -m 0755 deploy/desktop-access "$base/desktop-access"
 install -m 0755 deploy/maccabi-mcp /usr/local/bin/maccabi-mcp
 install -m 0644 deploy/maccabi-mcp.service /etc/systemd/system/
 systemctl daemon-reload

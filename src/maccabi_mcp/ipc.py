@@ -39,18 +39,11 @@ def encode(data: dict) -> bytes:
 
 
 async def request(op: str, *, owner: bool = False, **params) -> dict:
-    if op not in (OWNER if owner else TOOLS | {"directory"}):
+    if op not in (OWNER if owner else TOOLS):
         return {"status": "unsupported"}
     try:
-        if not owner and os.getenv("MACCABI_DESKTOP") == "1":
-            base = Path("/run/maccabi-desktop")
-            info = base.lstat()
-            if info.st_uid or not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
-                raise PermissionError("Expected a root-owned directory.")
-            address = base / ("directory.sock" if op == "directory" else "tools.sock")
-        else:
-            check_directory(tools_client=not owner)
-            address = PATH / "directory.sock" if op == "directory" else socket_path(owner)
+        check_directory(tools_client=not owner)
+        address = socket_path(owner)
         async with asyncio.timeout(145):
             reader, writer = await asyncio.open_unix_connection(address, limit=MAX_PACKET)
             try:
@@ -76,7 +69,6 @@ async def run_service(portal) -> None:
     lock = (PATH / "lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     guard = asyncio.Lock()
-    directory_guard = asyncio.Lock()
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
@@ -86,15 +78,7 @@ async def run_service(portal) -> None:
         try:
             msg = json.loads(await asyncio.wait_for(reader.readline(), 5))
             op = msg["op"]
-            if owner == "directory":
-                if op == "directory" and not directory_guard.locked():
-                    from .directory import search_doctors
-
-                    async with asyncio.timeout(120), directory_guard:
-                        result = await search_doctors(**msg["params"])
-                else:
-                    result = {"status": "directory_busy_or_invalid_request"}
-            elif op in (OWNER if owner else TOOLS) and isinstance(msg["params"], dict):
+            if op in (OWNER if owner else TOOLS) and isinstance(msg["params"], dict):
                 async with asyncio.timeout(138), guard:
                     result = await portal.dispatch(op, msg["params"])
         except Exception:  # noqa: BLE001 - never expose inputs in diagnostics
@@ -114,15 +98,10 @@ async def run_service(portal) -> None:
     def connect(owner):
         return lambda reader, writer: asyncio.create_task(handle(reader, writer, owner))
 
-    directory_socket = PATH / "directory.sock"
-    directory_socket.unlink(missing_ok=True)
     for owner in (False, True):
         socket_path(owner).unlink(missing_ok=True)
     try:
         async with (
-            await asyncio.start_unix_server(
-                connect("directory"), directory_socket, limit=MAX_PACKET
-            ),
             await asyncio.start_unix_server(connect(True), socket_path(True), limit=MAX_PACKET),
             await asyncio.start_unix_server(connect(False), socket_path(False), limit=MAX_PACKET),
         ):
@@ -136,7 +115,6 @@ async def run_service(portal) -> None:
                         await portal.expire()
     finally:
         await portal.close()
-        directory_socket.unlink(missing_ok=True)
         for owner in (True, False):
             socket_path(owner).unlink(missing_ok=True)
         lock.close()

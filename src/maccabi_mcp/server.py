@@ -56,10 +56,6 @@ def create_server(*, public_only: bool = False) -> FastMCP:
         specialty and city. Public availability is indicative. External links are optional
         and do not establish reviews, identity, availability or quality.
         """
-        if os.getenv("MACCABI_DESKTOP") == "1":
-            return await request(
-                "directory", name=name, specialty=specialty, city=city, limit=limit
-            )
         from .directory import search_doctors as search
 
         try:
