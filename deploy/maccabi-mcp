@@ -1,0 +1,24 @@
+#!/bin/sh
+# Root-owned launcher for the private VM. Never run user-supplied shell commands.
+set -eu
+umask 077
+case "${1:-serve}" in
+    serve|status) account=maccabi-reader ;;
+    public) account=maccabi-public ;;
+    login|authorize|review|logout) account=maccabi-mcp ;;
+    *) echo "Unknown command" >&2; exit 2 ;;
+esac
+desktop=0
+if test -f /etc/maccabi-mcp.desktop; then
+    desktop=1
+    if test "$account" = maccabi-mcp; then
+        echo "Run owner commands on the paired desktop." >&2
+        exit 1
+    fi
+fi
+cd /opt/maccabi-mcp
+exec /usr/sbin/runuser -u "$account" -- /usr/bin/env -i \
+    HOME="/var/lib/$account" PATH=/usr/bin:/bin LANG=C.UTF-8 \
+    MACCABI_RUN_DIR=/run/maccabi-mcp MACCABI_DESKTOP="$desktop" MACCABI_GROUP_ACCESS=1 MACCABI_BROWSER_CHANNEL=chrome \
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/maccabi-mcp/src \
+    /opt/maccabi-mcp/.venv/bin/python -m maccabi_mcp.cli "$@"

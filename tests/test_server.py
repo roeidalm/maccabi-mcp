@@ -1,0 +1,159 @@
+"""MCP, operator boundaries and session expiry. No network or personal records."""
+
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+from time import monotonic
+from unittest.mock import AsyncMock
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from maccabi_mcp import cli, ipc, portal
+from maccabi_mcp.server import create_server
+
+
+async def test_no_authorization_or_general_browser_tools():
+    tools = {t.name: t for t in await create_server().list_tools()}
+    assert set(tools) == {
+        "search_doctors",
+        "session_status",
+        "find_lab_results",
+        "read_record",
+        "list_appointments",
+        "list_slots",
+        "prepare_booking",
+        "prepare_message",
+        "prepare_cancellation",
+        "action_status",
+    }
+    assert {t.name for t in await create_server(public_only=True).list_tools()} == {
+        "search_doctors"
+    }
+    for name, tool in tools.items():
+        assert tool.annotations.readOnlyHint is not name.startswith("prepare_")
+        assert tool.outputSchema["type"] == "object"
+        assert not set(tool.inputSchema["properties"]) & {"file", "url", "password", "otp", "token"}
+
+
+async def test_stdio_end_to_end(tmp_path):
+    path = tmp_path / "synthetic.csv"
+    path.write_text("name,date,value\nB12,2024-01-02,200\nB12,2025-01-02,250\n")
+    server = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "maccabi_mcp.cli", "serve"],
+        env={"MACCABI_RUN_DIR": str(tmp_path / "missing"), "MACCABI_LABS_FILE": str(path)},
+    )
+    async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
+        await client.initialize()
+        result = await client.call_tool(
+            "find_lab_results", {"query": "ויטמין בי 12", "source": "file"}
+        )
+        assert result.structuredContent["latest"]["date"] == "2025-01-02"
+        assert "value" not in result.structuredContent["latest"]
+        status = await client.call_tool("session_status", {})
+        assert status.structuredContent["status"] == "service_unavailable"
+
+
+@pytest.fixture
+async def daemon(monkeypatch):
+    import tempfile
+
+    monkeypatch.delenv("MACCABI_DESKTOP", raising=False)
+    monkeypatch.delenv("MACCABI_GROUP_ACCESS", raising=False)
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        monkeypatch.setattr(ipc, "PATH", Path(directory))
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "maccabi_mcp.cli",
+            "service",
+            env={**os.environ, "MACCABI_RUN_DIR": directory},
+        )
+        try:
+            for _ in range(100):
+                if ipc.socket_path(False).is_socket():
+                    break
+                await asyncio.sleep(0.05)
+            assert ipc.socket_path(False).is_socket()
+            yield
+        finally:
+            if process.returncode is None:
+                process.terminate()
+                await asyncio.wait_for(process.wait(), 5)
+
+
+async def test_socket_boundaries(daemon):
+    for op in ("labs", "record", "message", "book", "appointments"):
+        assert (await ipc.request(op))["status"] == "login_required"
+    assert (await ipc.request("approve"))["status"] == "unsupported"
+    assert (await ipc.request("logout", owner=True))["status"] == "closed"
+    for target, op in (
+        ("tools.sock", "approve"),
+        ("directory.sock", "labs"),
+        ("tools.sock", "login"),
+    ):
+        path = ipc.PATH / target
+        assert path.stat().st_mode & 0o077 == 0
+        reader, writer = await asyncio.open_unix_connection(path)
+        writer.write(ipc.encode({"op": op, "params": {}}))
+        await writer.drain()
+        reply = json.loads(await reader.readline())
+        assert reply["status"] in ("invalid_request", "directory_busy_or_invalid_request")
+        writer.close()
+        await writer.wait_closed()
+
+
+async def test_session_review_lifecycle(monkeypatch):
+    p = portal.Portal()
+    p.verify = AsyncMock(return_value=True)
+    p.active = True
+    p.profile = "Synthetic profile"
+    p.deadline = monotonic() + 120
+    p.screen = AsyncMock(return_value=None)
+    item = portal.actions.PreparedAction(
+        {"review": "synthetic-private-panel", "action": "message"}, None, None, [], "message"
+    )
+    commit = AsyncMock(return_value={"status": "confirmed"})
+    monkeypatch.setattr(item, "commit", commit)
+    monkeypatch.setattr(portal.actions, "prepare_message", AsyncMock(return_value=item))
+    result = await p.dispatch("message", {})
+    assert "synthetic-private-panel" not in str(result)
+    assert (await p.dispatch("labs", {}))["status"] == "review_in_progress"
+    assert (await p.dispatch("review", {}))["preview"] == item.preview
+    assert (await p.dispatch("approve", {"review_id": "wrong"}))["status"] == "review_changed"
+    commit.assert_not_called()
+    params = {"review_id": result["review_id"]}
+    assert (await p.dispatch("approve", params))["status"] == "confirmed"
+    assert (await p.dispatch("approve", params))["status"] == "no_pending_review"
+    assert (await p.dispatch("outcome", params))["status"] == "confirmed"
+    commit.assert_awaited_once()
+    p.verify.return_value = False
+    assert (await p.dispatch("status", {}))["status"] == "login_required"
+    assert p.profile is None and p.last is None
+
+
+async def test_expiry_and_fail_closed_binding():
+    p = portal.Portal()
+    p.verify = AsyncMock(return_value=True)
+    p.binding = "temporary"
+    assert (await p.dispatch("bind", {"binding": "other"}))["status"] == "profile_changed"
+    assert not p.active
+    assert (await p.dispatch("bind", {"binding": "temporary"}))["status"] == "connected"
+    p.pending = ("example", None, monotonic() - 1)
+    assert (await p.dispatch("approve", {"review_id": "example"}))["status"] == "no_pending_review"
+    assert (await p.dispatch("outcome", {"review_id": "example"}))["status"] == "expired"
+    p.page = object()
+    p.playwright = AsyncMock()
+    p.deadline = monotonic() - 1
+    await p.expire()
+    assert p.page is None and not p.active
+
+
+def test_terminal_cannot_render_control_characters(capsys):
+    cli.show({"review": "ok\x1b[2J\u202ereverse"})
+    text = capsys.readouterr().out
+    assert "\x1b" not in text and "\u202e" not in text

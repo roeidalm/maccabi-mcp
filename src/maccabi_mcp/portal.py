@@ -1,0 +1,500 @@
+"""Session owned by a single person. Never serialize the browser state."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import secrets
+import sys
+from contextlib import suppress
+from pathlib import Path
+from time import monotonic
+from urllib.parse import urlsplit
+
+from playwright.async_api import Error, Page, async_playwright
+
+from . import actions
+from .labs import search_labs
+
+HOME = "https://online.maccabi4u.co.il/"
+AUTH = "mac.maccabi4u.co.il"
+PORTAL = "online.maccabi4u.co.il"
+SECTIONS = {
+    "appointments": (("זימון וביטול תורים", "זימון תורים"), ("תורים עתידיים", "התורים שלי")),
+    "schedule": (("זימון וביטול תורים", "זימון תורים"), ("זימון תור חדש",)),
+    "message": (
+        ("בקשות והודעות מרופאים/ות ומהמשרד",),
+        ("בקשות מהמשרד או מהרופא/ה", "שליחת בקשה חדשה"),
+    ),
+    "doctor_requests": (
+        ("בקשות והודעות מרופאים/ות ומהמשרד",),
+        ("כל הבקשות וההודעות מהרופאים/ות", "בקשות והודעות מרופאים"),
+    ),
+    "labs": (("תיק רפואי", "התיק הרפואי שלי"), ("תוצאות בדיקות", "תוצאות בדיקות מעבדה")),
+    "referrals": (("תיק רפואי",), ("הפניות", "הפניות לבדיקות וטיפולים")),
+    "prescriptions": (("תרופות ומרשמים",), ("מרשמים בתוקף", "מרשמים", "המרשמים שלי")),
+    "medications": (("תרופות ומרשמים",), ("תרופות שרכשתי", "רכישת תרופות בעבר", "תרופות קבועות")),
+    "vaccines": (("תיק רפואי",), ("חיסונים", "פנקס חיסונים")),
+    "visits": (("תיק רפואי",), ("סיכומי ביקור", "סיכומי ביקורים", "ביקורים אצל רופאים")),
+    "certificates": (("תיק רפואי",), ("אישורים רפואיים", "אישורים ומסמכים")),
+    "commitments": (("החזרים, אישורים והתחייבויות",), ("התחייבויות", "כל הבקשות")),
+    "reimbursements": (("החזרים, אישורים והתחייבויות",), ("החזרים כספיים", "ההחזרים שלי")),
+    "imaging": (("תיק רפואי",), ("תוצאות בדיקות דימות", "בדיקות דימות")),
+    "allergies": (("תיק רפואי",), ("רגישויות", "אלרגיות ורגישויות")),
+}
+
+
+class PortalError(Exception):
+    pass
+
+
+def on_host(page: Page, host: str) -> bool:
+    uri = urlsplit(page.url)
+    return uri.scheme == "https" and uri.netloc == host
+
+
+async def require_login_page(page):
+    if not on_host(page, AUTH) or urlsplit(page.url).path.rstrip("/") != "/login":
+        raise PortalError("unexpected_auth_screen")
+
+
+async def visible(page, labels):
+    """Select one navigation control across all aliases. Ignore matching page text."""
+    pattern = re.compile(r"^\s*(?:" + "|".join(map(re.escape, labels)) + r")\s*$")
+    controls = page.locator(
+        "a[href], button, [role=button], [role=link], [role=tab], [role=menuitem]"
+    ).filter(has_text=pattern, visible=True)
+    count = await controls.count()
+    if not count:
+        return None
+    if count != 1 or not await controls.evaluate("""el => {
+      if (!el.checkVisibility({visibilityProperty:true, opacityProperty:true}) ||
+          el.closest('[aria-hidden=true], [aria-disabled=true], [inert], :disabled')) return false;
+      return [el.href, el.formAction, el.form?.action].filter(Boolean).every(
+        url => new URL(url, location.href).origin === location.origin);
+    }"""):
+        raise PortalError("unsafe_or_ambiguous_control")
+    return controls
+
+
+async def settle(page):
+    await page.wait_for_load_state("domcontentloaded")
+    with suppress(Error):
+        await page.wait_for_load_state("networkidle", timeout=2200)
+
+
+async def active_profile(page):
+    """Only read a selected member control. Never infer identity from other records."""
+    if not on_host(page, PORTAL):
+        return None
+    labels = await page.evaluate("""() => {
+      const labels = new Set();
+      const add = value => {
+        const text = (value || '').trim().replace(/^הצג פרטים של[: ]*/, '').trim();
+        if (text && text.length <= 80 && !text.includes('\\n')) labels.add(text);
+      };
+      const selector = 'select,button,[role=combobox],[aria-haspopup]';
+      for (const el of document.querySelectorAll(selector)) {
+        if (!el.checkVisibility({visibilityProperty:true, opacityProperty:true}) ||
+            el.closest('[aria-hidden=true],[inert]')) continue;
+        const hint = [el.ariaLabel, el.title, el.innerText, el.previousElementSibling?.innerText,
+                      ...[...(el.labels || [])].map(e => e.innerText)];
+        if (!hint.some(t => t?.trim().startsWith('הצג פרטים של'))) continue;
+        add(el.selectedOptions?.[0]?.text || el.value || el.innerText);
+      }
+      for (const label of document.querySelectorAll('label,span,div,p')) {
+        if (!label.checkVisibility({visibilityProperty:true, opacityProperty:true}) ||
+            label.closest('[aria-hidden=true],[inert]') ||
+            !/^הצג פרטים של:?$/.test(label.innerText?.trim())) continue;
+        const el = label.nextElementSibling;
+        if (el?.checkVisibility({visibilityProperty:true, opacityProperty:true}) &&
+            !el.closest('[aria-hidden=true],[inert]') && !el.querySelector('option,ul')) {
+          add(el.innerText);
+        }
+      }
+      return [...labels];
+    }""")
+    return labels[0] if len(labels) == 1 else None
+
+
+_LAB_HEADINGS = ("תוצאות אחרונות לפי בדיקה", "תוצאות מעבדה אחרונות", "בדיקות מעבדה")
+
+# Verify the target section and collect its rendered rows in the same browser step.
+# A delayed redirect, a menu label or a dashboard tile cannot identify a section.
+_SECTION = r"""
+({labels, otherSections, labs}) => {
+  const main = 'main,[role=main],#mainContent,#MainContent';
+  const region = 'section,[role=tabpanel],[role=region]';
+  const heading = 'h1,h2,h3,h4,h5,h6,[role=heading]';
+  const omit = 'nav,aside,footer,[role=navigation],[aria-hidden=true],[hidden],[inert],' +
+               'script,style,template,input,textarea,select,button';
+  const shown = el => el.checkVisibility({visibilityProperty:true, opacityProperty:true}) &&
+                       !el.closest(omit);
+  const text = el => {
+    if (el.nodeType === Node.TEXT_NODE) return el.data;
+    if (el.nodeType !== Node.ELEMENT_NODE || !shown(el)) return '';
+    return [...el.childNodes].map(text).join(' ').replace(/\s+/g, ' ').trim();
+  };
+  const roots = new Set();
+  for (const el of document.querySelectorAll(heading + ',' + region + ',' + main)) {
+    if (!shown(el) || !el.closest(main)) continue;
+    if (el.matches(heading)) {
+      if (labels.includes(text(el))) roots.add(el.closest(region + ',' + main));
+    } else if (labels.includes(el.ariaLabel?.trim())) roots.add(el);
+  }
+  const scopes = [...roots].filter(el => ![...roots].some(other =>
+      other !== el && el.contains(other)));
+  if (scopes.length !== 1) return null;
+  const [root] = scopes;
+  if (root.closest('[aria-busy=true]')) return null;
+  const titles = [...root.querySelectorAll(heading)]
+    .filter(el => shown(el) && el.closest(region + ',' + main) === root);
+  if (titles.length && !labels.includes(text(titles[0]))) return null;
+  if (titles.slice(1).some(el => (el.tagName === titles[0].tagName ||
+          otherSections.includes(text(el))) && !labels.includes(text(el)))) return null;
+  // Disallow another visible panel within this section. Prefer an explicit
+  // unsupported layout over returning a different section's medical data.
+  const inScope = el => {
+    if (!shown(el) || el.closest('header,[aria-busy=true]')) return false;
+    for (let p = el.parentElement; p && p !== root; p = p.parentElement) {
+      if (p.matches(region) && (p.ariaLabel || p.querySelector(heading))) return false;
+    }
+    return true;
+  };
+  if (!labs) {
+    const rows = 'tr,[role=row],dl,article,[role=listitem]';
+    return [...root.querySelectorAll(rows)].filter(el =>
+      inScope(el) && !el.querySelector(rows) &&
+      (!el.matches('tr,[role=row]') || el.querySelector('td,[role=cell],[role=gridcell]'))
+    ).slice(0,500).map(text).filter(Boolean);
+  }
+  // Rebuild a minimal table. Never send the full DOM, links, input values or
+  // hidden rows to the parser. Preserve only the labels needed for association.
+  const inert = document.implementation.createHTMLDocument();
+  const clean = el => {
+    const copy = inert.createElement(el.localName);
+    for (const key of ['role','data-title','data-label']) {
+      if (el.hasAttribute(key)) copy.setAttribute(key, el.getAttribute(key));
+    }
+    if (el.matches('td,th,dt,dd,caption,[role=cell],[role=gridcell],[role=rowheader],' +
+                   '[role=columnheader]')) {
+      copy.textContent = text(el);
+    } else {
+      for (const child of el.children) if (shown(child)) copy.append(clean(child));
+    }
+    return copy;
+  };
+  const tables = 'table,[role=table],[role=grid],dl';
+  return [...root.querySelectorAll(tables)].filter(el => inScope(el) && !el.querySelector(tables))
+    .map(el => {
+      const table = clean(el);
+      const prev = el.previousElementSibling;
+      if (prev?.matches(heading + ',header') && shown(prev) && !table.querySelector('caption')) {
+        const caption = inert.createElement('caption');
+        caption.textContent = text(prev);
+        table.prepend(caption);
+      }
+      return table.outerHTML;
+    });
+}
+"""
+
+
+async def _section_data(page, section: str) -> list[str]:
+    if not on_host(page, PORTAL) or section not in SECTIONS:
+        raise PortalError("section_unverified")
+    labels = SECTIONS[section][1]
+    if section == "labs":
+        labels += _LAB_HEADINGS
+    elif section == "commitments":
+        # "All requests" is a navigation destination, not a commitments-only screen.
+        labels = ("התחייבויות",)
+    data = await page.evaluate(
+        _SECTION,
+        {
+            "labels": labels,
+            "otherSections": [label for _, names in SECTIONS.values() for label in names],
+            "labs": section == "labs",
+        },
+    )
+    if data is None or not on_host(page, PORTAL):
+        raise PortalError("section_unverified")
+    return data
+
+
+async def read_rows(page, contains: str, limit: int, *, section: str) -> dict:
+    if not 1 <= limit <= 30 or len(contains) > 100:
+        raise PortalError("invalid_filter")
+    data = await _section_data(page, section)
+    sanitized = (re.sub(r"(?<!\d)\d{8,}(?!\d)", "[redacted]", item)[:1200] for item in data)
+    rows = [item for item in sanitized if contains.casefold() in item.casefold()]
+    return {
+        "status": "ok" if rows else "no_matching_visible_rows" if data else "unsupported_layout",
+        "rows": rows[:limit],
+        "truncated": len(rows) > limit,
+        "scope": "Visible rows on one screen only. Empty results do not imply an empty record.",
+    }
+
+
+class Portal:
+    def __init__(self):
+        self.playwright = self.browser = self.page = None
+        self.pending = None
+        self.last = None
+        self.deadline = 0
+        self.profile = self.binding = None
+        self.active = False
+
+    async def close(self):
+        self.active = False
+        self.profile = self.binding = self.pending = self.last = self.page = None
+        self.deadline = 0
+        if self.browser:
+            with suppress(Error):
+                await self.browser.close()
+            self.browser = None
+        if self.playwright:
+            with suppress(Error):
+                await self.playwright.stop()
+            self.playwright = None
+
+    async def expire(self):
+        if (self.playwright and monotonic() >= self.deadline) or (
+            self.page and self.page.is_closed()
+        ):
+            await self.close()
+        elif self.pending and monotonic() >= self.pending[2]:
+            self.last = (self.pending[0], {"status": "expired"})
+            self.pending = None
+
+    async def login(self, ident: str, method: str):
+        if not re.fullmatch("[0-9]{9}", ident) or method not in {"push", "sms", "browser"}:
+            return {"status": "invalid_login_input"}
+        await self.close()
+        self.playwright = await async_playwright().start()
+        channel = os.getenv("MACCABI_BROWSER_CHANNEL") or (
+            "chrome"
+            if sys.platform == "darwin" and Path("/Applications/Google Chrome.app").exists()
+            else None
+        )
+        self.browser = await self.playwright.chromium.launch(
+            channel=channel, headless=method != "browser", chromium_sandbox=True
+        )
+        page = self.page = await self.browser.new_page(
+            locale="he-IL",
+            timezone_id="Asia/Jerusalem",
+            accept_downloads=False,
+            service_workers="block",
+        )
+        page.set_default_timeout(10000)
+        self.deadline = monotonic() + 180
+        response = await page.goto(HOME, wait_until="domcontentloaded", timeout=45000)
+        if response and response.status == 403:
+            raise PortalError("portal_access_denied")
+        field = page.get_by_role("textbox", name="מספר תעודת זהות")
+        await field.wait_for(timeout=30000)
+        await require_login_page(page)
+        await field.fill(ident)
+        await require_login_page(page)
+        await page.get_by_role("button", name="המשך", exact=True).click()
+        if method == "browser":
+            return {"status": "finish_in_browser"}
+        label = "כניסה מהירה ומאובטחת" if method == "push" else "קוד חד-פעמי ב-SMS"
+        button = page.get_by_role("button", name=re.compile(re.escape(label)))
+        await button.wait_for(timeout=18000)
+        await require_login_page(page)
+        await button.click()
+        return {"status": "approve_on_phone" if method == "push" else "otp_required"}
+
+    async def otp(self, code: str):
+        if not self.page or self.active or not re.fullmatch("[0-9]{4,8}", code):
+            raise PortalError("invalid_otp_state")
+        page = self.page
+        await require_login_page(page)
+        fields = page.locator("input:visible:not([type=hidden]):not([disabled]):not([readonly])")
+        count = await fields.count()
+        if count == 1:
+            await fields.fill(code)
+        elif count == len(code) and await fields.first.get_attribute("maxlength") == "1":
+            for i, digit in enumerate(code):
+                await require_login_page(page)
+                await fields.nth(i).fill(digit)
+        else:
+            raise PortalError("unsupported_otp_layout")
+        await asyncio.sleep(0.6)
+        if on_host(page, AUTH):
+            button = await visible(page, ("כניסה", "אישור", "המשך", "כניסה לאזור האישי"))
+            if button and await button.evaluate("el => !!el.closest('button')"):
+                await button.click()
+        return {"status": "verifying"}
+
+    async def verify(self):
+        return bool(self.page and self.profile and await active_profile(self.page) == self.profile)
+
+    async def wait_for_profile(self):
+        if not self.page or self.active:
+            return {"status": "no_login_pending"}
+        with suppress(Error):
+            await self.page.wait_for_url(
+                lambda url: urlsplit(url).hostname == PORTAL,
+                timeout=85000,
+                wait_until="domcontentloaded",
+            )
+            await settle(self.page)
+            self.profile = await active_profile(self.page)
+        if not self.profile:
+            await self.close()
+            return {"status": "login_or_profile_check_failed"}
+        self.binding = secrets.token_hex(16)
+        self.deadline = monotonic() + 120
+        return {"status": "profile_review_required"}
+
+    async def screen(self, section):
+        if section not in SECTIONS:
+            raise PortalError("unsupported_section")
+        page = self.page
+        await page.goto(HOME, wait_until="domcontentloaded", timeout=30000)
+        await settle(page)
+        if not await self.verify():
+            await self.close()
+            raise PortalError("login_or_profile_check_required")
+        group, labels = SECTIONS[section]
+        target = await visible(page, labels)
+        if not target:
+            menu = await visible(page, group)
+            if menu:
+                await menu.click()
+                await settle(page)
+                if not await self.verify():
+                    raise PortalError("profile_unverified")
+                target = await visible(page, labels)
+        if not target or not on_host(page, PORTAL):
+            raise PortalError("section_unavailable")
+        await target.click()
+        await settle(page)
+        if not await self.verify():
+            raise PortalError("profile_unverified")
+        return page
+
+    async def private(self, op, params):
+        if op == "record":
+            section = params["section"]
+            if section in {"labs", "schedule", "message"}:
+                raise PortalError("unsupported_section")
+            page = await self.screen(section)
+            data = await read_rows(page, params["contains"], params["limit"], section=section)
+            if not await self.verify():
+                raise PortalError("profile_unverified")
+            return data
+        if op == "labs":
+            allowed = {"query", "date_from", "date_to", "limit", "include_values"}
+            if params.keys() - allowed:
+                raise PortalError("invalid_filter")
+            page = await self.screen("labs")
+            latest = await visible(page, _LAB_HEADINGS[:1])
+            if latest:
+                await latest.click()
+                await settle(page)
+                if not await self.verify():
+                    raise PortalError("profile_unverified")
+            tables = await _section_data(page, "labs")
+            if not await self.verify():
+                raise PortalError("profile_unverified")
+            return search_labs(pages=tables, **params)
+        section, func = {
+            "appointments": ("appointments", actions.list_appointments),
+            "cancel": ("appointments", actions.prepare_cancellation),
+            "slots": ("schedule", actions.list_slots),
+            "book": ("schedule", actions.prepare_booking),
+            "message": ("message", actions.prepare_message),
+        }[op]
+        page = await self.screen(section)
+        result = await func(page, **params)
+        if not await self.verify():
+            raise PortalError("profile_unverified")
+        if isinstance(result, actions.PreparedAction):
+            review_id = secrets.token_hex(10)
+            self.pending = (review_id, result, monotonic() + 180)
+            return {
+                "status": "pending_owner_review",
+                "review_id": review_id,
+                "action": result.preview["action"],
+                "expires_within_seconds": 180,
+                "instruction": "Ask the owner to review in their own terminal. No action confirmed.",
+            }
+        return result
+
+    async def dispatch(self, op, params):
+        await self.expire()
+        try:
+            if op == "logout":
+                await self.close()
+                return {"status": "closed"}
+            if op == "login":
+                try:
+                    return await self.login(**params)
+                except (Error, PortalError, asyncio.CancelledError):
+                    await self.close()
+                    raise
+            if op == "otp":
+                return await self.otp(**params)
+            if op == "wait":
+                return await self.wait_for_profile()
+            if op in {"profile", "bind"}:
+                if not self.binding or self.active or not await self.verify():
+                    return {"status": "profile_not_available"}
+                if op == "profile":
+                    return {"status": "profile", "profile": self.profile, "binding": self.binding}
+                if not secrets.compare_digest(self.binding, params["binding"]):
+                    return {"status": "profile_changed"}
+                self.binding = None
+                self.active = True
+                self.deadline = monotonic() + 600
+                return {"status": "connected"}
+            if self.active and (not await self.verify() or monotonic() >= self.deadline):
+                await self.close()
+            if op == "status":
+                return {
+                    "status": "connected" if self.active else "login_required",
+                    "pending": bool(self.pending),
+                }
+            if op == "outcome":
+                if self.pending and params.get("review_id") == self.pending[0]:
+                    return {"status": "pending_owner_review"}
+                if self.last and params.get("review_id") == self.last[0]:
+                    return self.last[1]
+                return {"status": "unknown"}
+            if not self.active:
+                return {"status": "login_required", "instruction": "Owner must log in outside MCP."}
+            if op in {"discard", "review", "approve"}:
+                if not self.pending:
+                    return {"status": "no_pending_review"}
+                key, item, _ = self.pending
+                if op == "review":
+                    return {
+                        "status": "review",
+                        "review_id": key,
+                        "profile": self.profile,
+                        "preview": item.preview,
+                    }
+                if not secrets.compare_digest(params["review_id"], key):
+                    return {"status": "review_changed"}
+                self.pending = None
+                self.last = (key, {"status": "unknown"})
+                self.last = (
+                    key,
+                    await item.commit() if op == "approve" else {"status": "discarded"},
+                )
+                return self.last[1]
+            if self.pending:
+                return {"status": "review_in_progress"}
+            return await self.private(op, params)
+        except PortalError as e:
+            return {"status": str(e)}
+        except actions.ActionError as e:
+            return {"status": "action_not_confirmed", "reason": str(e)}
+        except ValueError:
+            return {"status": "invalid_input"}
+        except Error:
+            return {"status": "portal_unavailable", "instruction": "Check the portal manually."}

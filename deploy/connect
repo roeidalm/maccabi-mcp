@@ -1,0 +1,32 @@
+#!/bin/sh
+# Run the desktop service and the private SSH connection together in the foreground.
+set -eu
+umask 077
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+host=${1:?Supply the SSH alias of the private host}
+base=${MACCABI_RUN_DIR:-"$HOME/.local/state/maccabi-mcp"}
+service=
+link=
+finish() {
+    if test -n "$link"; then kill "$link" 2>/dev/null || true; fi
+    if test -n "$service"; then kill "$service" 2>/dev/null || true; fi
+    wait || true
+}
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
+"$root/.venv/bin/maccabi-mcp" service &
+service=$!
+tries=0
+while ! test -S "$base/tools.sock"; do
+    tries=$((tries+1))
+    if test "$tries" -gt 60 || ! kill -0 "$service" 2>/dev/null; then exit 1; fi
+    sleep 0.2
+done
+sleep 1
+kill -0 "$service" 2>/dev/null || exit 1
+"$root/deploy/desktop-link" "$host" &
+link=$!
+while kill -0 "$link" 2>/dev/null && kill -0 "$service" 2>/dev/null; do
+    sleep 2
+done
+exit 1

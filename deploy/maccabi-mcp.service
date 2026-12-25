@@ -1,0 +1,32 @@
+[Unit]
+Description=Private Maccabi Online browser session
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=maccabi-mcp
+Group=maccabi-reader
+RuntimeDirectory=maccabi-mcp
+RuntimeDirectoryMode=0710
+Environment=MACCABI_RUN_DIR=/run/maccabi-mcp
+Environment=MACCABI_GROUP_ACCESS=1
+Environment=MACCABI_BROWSER_CHANNEL=chrome
+Environment=PYTHONPATH=/opt/maccabi-mcp/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=/var/lib/maccabi-mcp
+WorkingDirectory=/opt/maccabi-mcp
+ExecStart=/opt/maccabi-mcp/.venv/bin/python -m maccabi_mcp.cli service
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/maccabi-mcp
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target
