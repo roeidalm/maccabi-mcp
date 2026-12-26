@@ -479,3 +479,184 @@ async def test_dashboard_wont_open_foreign_or_ambiguous_targets(page):
         with pytest.raises(portal.PortalError, match="unsafe_or_ambiguous_control"):
             await portal.online._click(page, page.locator("a:visible,button:visible"))
         assert page.url == portal.HOME
+
+
+_APPOINTMENT_NOTICE = """<h1>תורים עתידיים</h1>
+    <div>באפשרותך לצפות בכל התורים העתידיים שנקבעו עבורך.
+      לעריכה או ביטול יש ללחוץ על פרטי התור</div>
+    <span class="FutureAppointments__secondaryTitle">
+      למתן הרשאה להעברה פרטי תורים מגופי קבוצת מכבי יש
+      <button onclick="document.title='permission'">ללחוץ כאן</button>
+    </span>"""
+_REQUESTS = """<h1>החזרים אישורים והתחייבויות</h1>
+    <div class="StatusRequest__wrapStatusReq">
+      <button class="module__link" onclick="document.title='changed'">כל הבקשות</button>
+      <p>לא נמצאו בקשות או אישורי תרופות מהשנה האחרונה</p>
+    </div>"""
+_SENSITIVITY = """<h1>רגישות לתרופות</h1>
+    <div class="NoSensitivities__wrap"><h2>לא מעודכנת רגישות לתרופות</h2></div>"""
+_PRESCRIPTIONS = """<h1>התרופות והמרשמים שלך</h1>
+    <ul class="LobbyHeader__tabsWrap">
+      <li class="active"><a>כל התרופות</a></li>
+      <li><a onclick="this.parentNode.previousElementSibling.className='';
+        this.parentNode.className='active';document.getElementById('notice').hidden=false">
+        מרשמים בתוקף</a></li>
+    </ul>
+    <div id="notice" hidden class="NoMedicationsResults__noMedswrap">לא נמצאו תוצאות</div>"""
+
+
+async def test_dashboard_empty_requires_verified_member_before_and_after(page):
+    import hmac
+
+    service = portal.Portal()
+    service.page, service.active, service.dashboard = page, True, True
+    service.profile = "Example"
+    identifier = "0" * 9
+    salt = os.urandom(32)
+    service.account = {
+        "salt": salt.hex(),
+        "tag": hmac.digest(salt, identifier.encode(), "sha256").hex(),
+    }
+    for section, content in (
+        ("appointments", _APPOINTMENT_NOTICE),
+        ("appointments", _APPOINTMENT_NOTICE.replace("ללחוץ כאן", "לחץ כאן")),
+        ("allergies", _SENSITIVITY),
+        ("prescriptions", _PRESCRIPTIONS),
+        ("commitments", _REQUESTS),
+        ("reimbursements", _REQUESTS),
+    ):
+        label = portal.online.SUPPORTED_CARDS[section][1]
+        await page.set_content(f"""
+          <header><a class="Logout__iconText">התנתקות</a></header>
+          <span class="TimeGreetingText-module__name">Example</span>
+          <button class="Navigation__buttonExpand">תיק רפואי</button>
+          <a class="Navigation__navLink" onclick="show(false)">{label}</a>
+          <a class="Navigation__navLink" onclick="show(true)">תוצאות בדיקות</a>
+          <main id="latest" class="TestsResults__wrap___example">
+            <h1>תוצאות בדיקות</h1>
+            <ul class="TestsResults__tabsWrap">
+              <li class="active"><a>תוצאות מעבדה אחרונות</a></li>
+            </ul>
+            <div class="AddNameAndId__wrapFromLobby">
+              <span class="AddNameAndId__memberName">Example</span>
+              <span class="AddNameAndId__memberID">{identifier}</span>
+            </div>
+          </main>
+          <main id="section" hidden class="App__inner___example">{content}</main>
+          <script>function show(labs) {{
+            document.getElementById('latest').hidden=!labs;
+            document.getElementById('section').hidden=labs;
+          }}</script>""")
+        result = await portal.online.collect(service, section)
+        assert result == {"rows": [], "pages": 1, "truncated": True, "observed_empty": section}
+        assert await service.verify() and not await page.title()
+
+    # If a different filter is selected the empty notice has no supported scope.
+    await page.locator(".module__link").evaluate("el=>el.textContent='Other'")
+    with pytest.raises(portal.PortalError, match="no_readable_rows"):
+        await portal.online.collect(service, "commitments")
+    assert await service.verify()
+    await page.locator(".module__link").evaluate("el=>el.textContent='כל הבקשות'")
+    await page.evaluate("""() => {
+        const previous = window.show;
+        window.show = labs => {
+          previous(labs);
+          if (labs) document.querySelector('.AddNameAndId__memberID').innerText='1'.repeat(9);
+        };
+    }""")
+    with pytest.raises(portal.PortalError, match="profile_unverified"):
+        await portal.online.collect(service, "commitments")
+
+
+async def test_reject_unverified_or_ambiguous_empty_notices(page):
+    for section, markup in (
+        ("appointments", _APPOINTMENT_NOTICE.replace("ללחוץ כאן", "Other")),
+        ("appointments", _APPOINTMENT_NOTICE.replace("שנקבעו עבורך", "שנקבעו")),
+        ("appointments", _APPOINTMENT_NOTICE + "<span>Additional text</span>"),
+        ("appointments", _APPOINTMENT_NOTICE + "<iframe></iframe>"),
+        ("appointments", _APPOINTMENT_NOTICE + "<ul></ul>"),
+        ("appointments", _APPOINTMENT_NOTICE + "<a href='#'></a>"),
+        ("appointments", _APPOINTMENT_NOTICE + '<div class="AppointmentCard"></div>'),
+        ("appointments", _APPOINTMENT_NOTICE + "<button>לחץ כאן</button>"),
+        ("commitments", _REQUESTS.replace("מהשנה האחרונה", "מהחודש האחרון")),
+        ("reimbursements", _REQUESTS.replace("<p>", "<p aria-hidden='true'>")),
+        ("prescriptions", _PRESCRIPTIONS.replace('id="notice" hidden', 'id="notice"')),
+        ("allergies", _SENSITIVITY.replace("<h2>", "<h2 hidden>")),
+        ("allergies", _SENSITIVITY + "<form><button>Consent</button></form>"),
+        ("allergies", _SENSITIVITY + '<div class="module__listitem">Record</div>'),
+        ("allergies", _SENSITIVITY + '<div class="Loading">Loading</div>'),
+        ("allergies", _SENSITIVITY + '<div aria-busy="true">Updating</div>'),
+        ("allergies", _SENSITIVITY + '<span class="TimeGreetingText-module__name">Other</span>'),
+        ("allergies", _SENSITIVITY + '<div class="App__inner___duplicate">Other</div>'),
+    ):
+        await page.set_content(
+            '<span class="TimeGreetingText-module__name">Example</span>'
+            f'<main class="App__inner___example">{markup}</main>'
+        )
+        assert not await page.evaluate(
+            portal.online._EMPTY,
+            {
+                "name": "Example",
+                "section": section,
+                "heading": portal.online._EMPTY_HEADINGS[section],
+                "tab": "מרשמים בתוקף",
+            },
+        )
+
+
+async def test_appointment_notice_rechecked_and_discarded_if_rows_arrive(page, monkeypatch):
+    await page.set_content(f"""
+        <span class="TimeGreetingText-module__name">Example</span>
+        <a class="Navigation__navLink">תורים עתידיים</a>
+        <main class="App__inner___example">{_APPOINTMENT_NOTICE}</main>""")
+    evaluate = page.evaluate
+    checks = []
+
+    async def delayed_list(script, args):
+        result = await evaluate(script, args)
+        if script == portal.online._EMPTY:
+            checks.append(result)
+            await evaluate(
+                "document.querySelector('main').append(document.createElement('article'))"
+            )
+        return result
+
+    monkeypatch.setattr(page, "evaluate", delayed_list)
+    with pytest.raises(portal.PortalError, match="no_readable_rows"):
+        await portal.online._empty_card(page, "appointments", "Example")
+    assert checks == [True, False]
+    assert not await page.title()
+
+
+async def test_lazy_cards_require_a_stable_prefix(page, monkeypatch):
+    monkeypatch.setattr(portal.collector, "_MAX_PAGES", 2)
+    for tamper in (False, True):
+        await page.set_content("""
+        <span class="TimeGreetingText-module__name">Example</span>
+        <main class="App__inner___test">
+          <h1>Example</h1>
+          <div style="height:2000px"></div>
+          <div class="item"><div class="module__SideStripe color-0"></div>
+             <span>Example</span><span class="record">First</span></div>
+        </main>""")
+        await page.evaluate(
+            """tamper => {
+          window.onscroll=()=>{
+            window.onscroll=null;
+            const row=document.querySelector('.item');
+            const next=row.cloneNode(true);
+            next.querySelector('.record').innerText='Second';
+            row.after(next);
+            if(tamper)row.querySelector('.record').innerText='Changed';
+          }
+        }""",
+            tamper,
+        )
+        task = portal.online._timeline(page, "Example", "Example", "", ".item", True)
+        if tamper:
+            with pytest.raises(portal.PortalError, match="ambiguous_section"):
+                await task
+        else:
+            result = await task
+            assert result["rows"] == ["First", "Second"] and result["pages"] == 2
+        await page.evaluate("window.scrollTo(0,0)")

@@ -24,8 +24,11 @@ async def test_no_authorization_or_general_browser_tools():
         "archive_status",
         "sync_records",
         "find_lab_results",
+        "list_documents",
+        "read_document_chunk",
         "read_record",
         "list_appointments",
+        "list_clinic_slots",
         "list_slots",
         "prepare_booking",
         "prepare_message",
@@ -173,3 +176,44 @@ def test_terminal_cannot_render_control_characters(capsys):
     cli.show({"review": "ok\x1b[2J\u202ereverse"})
     text = capsys.readouterr().out
     assert "\x1b" not in text and "\u202e" not in text
+
+
+async def test_document_sync_is_owner_only_and_never_picks_a_live_slot(monkeypatch):
+    service = portal.Portal()
+    for op in ("save_lab_report", "save_attachment"):
+        assert op in ipc.OWNER and op not in ipc.TOOLS
+        assert await ipc.request(op) == {"status": "unsupported"}
+        assert (await service.dispatch(op, {}))["status"] == "login_required"
+    service.active = service.dashboard = True
+    service.verify = AsyncMock(return_value=True)
+    service.deadline = monotonic() + 120
+    service.pending = ("review", object(), service.deadline)
+    for op in ("save_lab_report", "save_attachment", "clinic_slots"):
+        assert (await service.dispatch(op, {}))["status"] == "review_in_progress"
+    service.pending = None
+    for op in ("save_lab_report", "save_attachment", "clinic_slots"):
+        assert (await service.dispatch(op, {"url": "bad"}))["status"] == "invalid_input"
+    client = create_server()
+    forward = AsyncMock(return_value={"status": "login_required"})
+    monkeypatch.setattr("maccabi_mcp.server.request", forward)
+    args = {"doctor_key": "AB" * 32, "doctor": "דוגמה בדיקה"}
+    _, response = await client.call_tool("list_clinic_slots", args)
+    assert response["status"] == "login_required"
+    forward.assert_awaited_once_with("clinic_slots", **args)
+
+
+async def test_attachment_resume_and_skips(monkeypatch):
+    owner = AsyncMock(
+        side_effect=[
+            {"status": "ok", "created": True, "total": 3},
+            {"status": "login_required"},
+            {"status": "no_attachment", "total": 2},
+        ]
+    )
+    show = []
+    monkeypatch.setattr(cli, "owner", owner)
+    monkeypatch.setattr(cli, "show", show.append)
+    assert await cli.run_attachments("visits", 0) == 1
+    assert show[-1] == {"status": "login_required", "resume_from": 1, "saved": 1}
+    assert await cli.run_attachments("visits", show[-1]["resume_from"]) == 2
+    assert show[-1]["skipped"] == 1 and show[-1]["status"] == "partial"

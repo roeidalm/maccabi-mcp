@@ -71,6 +71,7 @@ def _doctor(card: Tag) -> dict:
         label = _text(row, ".contactDetailsTxt").rstrip(":")
         if label in ("טלפון", "זימון תורים"):
             phones.append({"type": label, "number": _text(row, ".contactDetailsAns")})
+    profile = _profile(card)
     # These are opt-in links only. No requests go to map or review sites.
     return {
         "name": name,
@@ -79,7 +80,8 @@ def _doctor(card: Tag) -> dict:
         "phones": phones,
         "notices": [el.get_text(" ", strip=True) for el in card.select(".docResualtList li")],
         "next_appointments": _availability(card),
-        "profile_url": _profile(card),
+        "profile_url": profile,
+        "doctor_key": profile.split("=", 1)[1] if profile else None,
         "booking_button_shown": "זימון תור" in _text(card, ".zimunButtons"),
         "map_url": (
             "https://www.google.com/maps/search/?" + urlencode({"api": 1, "query": address})

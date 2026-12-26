@@ -145,6 +145,14 @@ async def control(args):
         return await run_sync("all")
     elif args.command == "sync":
         return await run_sync(args.section)
+    elif args.command == "sync-history":
+        return await run_history(args.start)
+    elif args.command == "sync-report":
+        result = await owner("save_lab_report")
+        show(result)
+        return 0 if result["status"] == "ok" else 1
+    elif args.command == "sync-attachments":
+        return await run_attachments(args.section, args.start)
     elif args.command == "archive-status":
         state = await request("archive_status")
         show(state)
@@ -168,6 +176,77 @@ async def run_sync(section):
     return 0 if result["status"] == "ok" else 2 if result["status"] == "partial" else 1
 
 
+async def run_attachments(section, start):
+    """Keep each verified attachment even when the next portal read fails."""
+    if not 0 <= start < 100:
+        show({"status": "invalid_index"})
+        return 1
+    created = saved = skipped = 0
+    index = start
+    while index < 100:
+        step = await owner("save_attachment", section=section, index=index)
+        if step["status"] not in {"ok", "no_attachment"}:
+            show({"status": step["status"], "resume_from": index, "saved": saved})
+            return 1
+        if step["status"] == "ok":
+            created += int(step["created"])
+            saved += 1
+        else:
+            skipped += 1
+        index += 1
+        last = index >= step["total"] or index == 100
+        show(
+            {
+                "status": "partial" if last else "in_progress",
+                "saved": saved,
+                "created": created,
+                "skipped": skipped,
+                "resume_from": None if last else index,
+                "coverage": "Visible supported PDF cards only. Some files may be missing.",
+            }
+        )
+        if last:
+            break
+        await asyncio.sleep(0.3)
+    return 2
+
+
+async def run_history(start):
+    """Run separate owner requests so earlier comparisons survive interruption."""
+    if start < 0:
+        show({"status": "invalid_index"})
+        return 1
+    total = None
+    index = start
+    compared = 0
+    while total is None or index < total:
+        step = await owner("history_step", index=index)
+        if step["status"] != "limited":
+            show({"status": step["status"], "resume_from": index, "processed": index - start})
+            return 1
+        if total is not None and step["total"] != total:
+            show({"status": "history_changed", "resume_from": 0})
+            return 1
+        total = step["total"]
+        compared += int(step["compared"])
+        index += 1
+        if index == total or (index - start) % 5 == 0:
+            show(
+                {
+                    "status": "partial" if index == total else "in_progress",
+                    "total": total,
+                    "processed": index - start,
+                    "compared": compared,
+                    "stored_rows": step["stored_rows"],
+                    "resume_from": None if index == total else index,
+                    "coverage": "Visible comparisons only. Older results may be missing.",
+                }
+            )
+        if index < total:
+            await asyncio.sleep(0.3)
+    return 2
+
+
 def main():
     parser = argparse.ArgumentParser(description="Single-owner Maccabi MCP")
     commands = parser.add_subparsers(dest="command")
@@ -177,6 +256,7 @@ def main():
         "service",
         "vault-check",
         "archive-status",
+        "sync-report",
         "authorize",
         "review",
         "logout",
@@ -185,6 +265,15 @@ def main():
         commands.add_parser(name)
     sync = commands.add_parser("sync")
     sync.add_argument("--section", default="all", help="One medical section or all")
+    files = commands.add_parser("sync-attachments", help="Save supported PDFs from visible records")
+    files.add_argument(
+        "--section", required=True, choices=["referrals", "certificates", "imaging", "visits"]
+    )
+    files.add_argument("--start", type=int, default=0, help="Zero-based resume index")
+    history = commands.add_parser("sync-history", help="Save visible laboratory comparisons")
+    history.add_argument(
+        "--start", "--start-index", type=int, default=0, help="Zero-based resume index"
+    )
     auth = commands.add_parser("login")
     auth.add_argument("--sync", action="store_true", help="Sync supported sections after approval")
     auth.add_argument("--method", choices=["push", "sms", "browser"], default="push")

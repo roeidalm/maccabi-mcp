@@ -53,6 +53,7 @@ def test_earliest_visible_date_modes_and_public_links():
         doc["profile_url"] == f"https://serguide.maccabi4u.co.il{PROFILE_PATH}?ItemKeyIndex={KEY}"
     )
     assert doc["booking_button_shown"]
+    assert doc["doctor_key"] == KEY
     assert parse_qs(urlsplit(doc["map_url"]).query)["query"] == ["רחוב דוגמה 9, חיפה"]
     assert parse_qs(urlsplit(doc["review_search_url"]).query)["q"] == ["ד״ר רופאה חוות דעת פורום"]
 
@@ -63,6 +64,7 @@ def test_invalid_date_and_untrusted_profile_do_not_produce_appointments_or_links
     )
     doc = _parse_results(html, 1)["doctors"][0]
     assert doc["profile_url"] is None
+    assert doc["doctor_key"] is None
     assert all(slot["date"] is None for slot in doc["next_appointments"])
 
 

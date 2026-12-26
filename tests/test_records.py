@@ -177,6 +177,69 @@ async def test_structured_appointments_and_confirmed_empty(signed):
     ] == ["Synthetic"]
 
 
+async def test_permission_notice_never_reports_zero_appointments(signed):
+    params = {"section": "appointments"}
+    collector.collect.return_value = {**SAMPLE, "rows": ["Older example"]}
+    await signed.dispatch("sync", params)
+    notice = {"rows": [], "pages": 1, "truncated": True, "observed_empty": "appointments"}
+    collector.collect.return_value = notice
+    report = await signed.dispatch("sync", params)
+    assert report["status"] == "limited" and report["stored_rows"] == 1
+    assert "could not be verified" in report["empty_scope"]
+    assert "appointments" not in archive.load()["sections"]["appointments"]
+    for op, query in (("appointments", {}), ("record", params)):
+        result = await signed.dispatch(op, query)
+        assert result["status"] == "unverified" and "Maccabi" in result["instruction"]
+        assert "appointments" not in result and "rows" not in result
+    assert records.query("record", {**params, "history": True})["rows"] == ["Older example"]
+    collector.collect.return_value = {**notice, "appointments": []}
+    assert (await signed.dispatch("sync", params))["status"] == "unreadable"
+    assert records.query("appointments", {})["status"] == "unverified"
+
+
+@pytest.mark.parametrize("section", ["allergies", "prescriptions", "commitments", "reimbursements"])
+async def test_verified_empty_preserves_older_rows_and_limits_scope(signed, section):
+    params = {"section": section}
+    collector.collect.return_value = {**SAMPLE, "rows": ["Older example"]}
+    await signed.dispatch("sync", params)
+    collector.collect.return_value = {
+        "rows": [],
+        "pages": 1,
+        "truncated": True,
+        "observed_empty": section,
+    }
+    receipt = await signed.dispatch("sync", params)
+    assert receipt["status"] == "limited" and receipt["rows_in_last_sync"] == 0
+    assert receipt["stored_rows"] == 1 and receipt["empty_scope"] == records.EMPTY_SCOPES[section]
+    if section in {"commitments", "reimbursements"}:
+        assert "last year" in receipt["empty_scope"]
+    status = records.status()["sections"][section]
+    assert status["empty_scope"] == receipt["empty_scope"]
+    current = records.query("record", params)
+    assert current["status"] == "no_match" and current["rows"] == []
+    assert current["empty_scope"] == current["snapshot"]["empty_scope"] == status["empty_scope"]
+    assert records.query("record", {**params, "history": True})["rows"] == ["Older example"]
+    collector.collect.return_value = {**SAMPLE, "rows": ["New example"]}
+    await signed.dispatch("sync", params)
+    assert "empty_scope" not in records.status()["sections"][section]
+    assert "empty_scope" not in records.query("record", params)
+
+
+async def test_unknown_or_mismatched_empty_markers_never_replace_data(signed):
+    for section, marker in (
+        ("visits", "visits"),
+        ("prescriptions", "allergies"),
+        ("commitments", "reimbursements"),
+        ("allergies", None),
+    ):
+        params = {"section": section}
+        collector.collect.return_value = {**SAMPLE, "rows": ["Existing"]}
+        await signed.dispatch("sync", params)
+        collector.collect.return_value = {**SAMPLE, "rows": [], "observed_empty": marker}
+        assert (await signed.dispatch("sync", params))["status"] == "unreadable"
+        assert records.query("record", params)["rows"] == ["Existing"]
+
+
 async def test_no_action_sync_or_interference_during_review(signed, storage):
     for section in ("book", "message", "schedule", "cancel", "profile", "../../anything"):
         assert (await signed.dispatch("sync", {"section": section}))[

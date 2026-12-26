@@ -15,6 +15,26 @@ _WARNING = (
     "Past results may be corrected or withdrawn. Verify changing information in Maccabi."
 )
 _LAB_ARGS = {"query", "date_from", "date_to", "limit", "include_values"}
+_REQUEST_SCOPE = (
+    "At the last sync, the portal showed no requests or medication approvals for the last year. "
+    "Older records and other views were not checked. Do not infer absence of coverage or care."
+)
+EMPTY_SCOPES = {
+    "appointments": (
+        "Only the introduction and permission notice were visible. "
+        "The appointment list could not be verified. Do not infer there are no appointments."
+    ),
+    "allergies": (
+        "No medication sensitivity was recorded on the displayed screen. "
+        "This does not rule out medication sensitivities or other allergies."
+    ),
+    "prescriptions": (
+        "No results appeared on the valid prescriptions tab. "
+        "Do not infer that the member uses no medication or has no prescription history."
+    ),
+    "commitments": _REQUEST_SCOPE,
+    "reimbursements": _REQUEST_SCOPE,
+}
 
 
 class OwnerMismatch(Exception):
@@ -60,8 +80,8 @@ def check_profile(account, profile):
     return data or {"format": 1, "account": account, "profile": profile, "sections": {}}
 
 
-def _summary(item: dict) -> dict:
-    return {
+def _summary(item: dict, section: str) -> dict:
+    summary = {
         "synced_at": item.get("synced_at"),
         "last_attempt_at": item.get("attempted_at"),
         "last_attempt": item.get("attempt", "never"),
@@ -71,6 +91,9 @@ def _summary(item: dict) -> dict:
         "limited": item.get("limited", False),
         "skipped_rows": item.get("skipped", 0),
     }
+    if section in EMPTY_SCOPES and item.get("observed_empty") == section:
+        summary["empty_scope"] = EMPTY_SCOPES[section]
+    return summary
 
 
 def status() -> dict:
@@ -81,7 +104,7 @@ def status() -> dict:
     return {
         "status": "ready" if any(i.get("synced_at") for i in items.values()) else "empty",
         "source": "encrypted_archive",
-        "sections": {s: _summary(items.get(s, {})) for s in collector.SECTIONS},
+        "sections": {s: _summary(items.get(s, {}), s) for s in collector.SECTIONS},
         "coverage": _WARNING,
     }
 
@@ -91,7 +114,7 @@ def note_failure(data: dict, section: str, reason: str) -> dict:
     item = data["sections"].setdefault(section, {})
     item.update(attempted_at=_now(), attempt=reason)
     archive.save(data)
-    return {"status": reason, "section": section, **_summary(item)}
+    return {"status": reason, "section": section, **_summary(item, section)}
 
 
 def _row_key(row: dict):
@@ -110,14 +133,27 @@ def store(data: dict, section: str, result: dict) -> dict:
             for text in result["rows"]
             if text.strip()
         ]
-    if not rows and not (section == "appointments" and result.get("appointments") == []):
+    empty = (
+        section in EMPTY_SCOPES
+        and result.get("observed_empty") == section
+        and "appointments" not in result
+        and result["rows"] == []
+        and not skipped
+    )
+    if "observed_empty" in result and not empty:
+        return note_failure(data, section, "unreadable")
+    if (
+        not rows
+        and not empty
+        and not (section == "appointments" and result.get("appointments") == [])
+    ):
         return note_failure(data, section, "unreadable")
     # Newest screen first. A disappearing or modified row is history, never
     # evidence that a prescription, referral or appointment is still active.
     previous = data["sections"].get(section, {})
     fresh = {_row_key(r): {**r, "last_seen_at": now} for r in rows}
     prior = [r for r in previous.get("rows", []) if _row_key(r) not in fresh]
-    limited = bool(result["truncated"] or skipped)
+    limited = bool(empty or result["truncated"] or skipped)
     item = {
         "attempt": "limited" if limited else "ok",
         "attempted_at": now,
@@ -128,13 +164,15 @@ def store(data: dict, section: str, result: dict) -> dict:
         "current": len(fresh),
         "rows": list(fresh.values()) + prior,
     }
+    if empty:
+        item["observed_empty"] = section
     if section == "appointments" and "appointments" in result:
         item["appointments"] = [
             {key: row[key] for key in ("date", "time", "details")} for row in result["appointments"]
         ]
     data["sections"][section] = item
     archive.save(data)
-    return {"status": item["attempt"], "section": section, **_summary(item)}
+    return {"status": item["attempt"], "section": section, **_summary(item, section)}
 
 
 def _records(item, section, contains="", limit=10, offset=0, history=False):
@@ -166,9 +204,11 @@ def query(op: str, params: dict) -> dict:
     meta = {
         "source": "encrypted_archive",
         "section": section,
-        "snapshot": _summary(item),
+        "snapshot": _summary(item, section),
         "coverage": _WARNING,
     }
+    if "empty_scope" in meta["snapshot"]:
+        meta["empty_scope"] = meta["snapshot"]["empty_scope"]
     if not item.get("synced_at"):
         return {
             "status": "not_synced",
@@ -176,7 +216,19 @@ def query(op: str, params: dict) -> dict:
             **meta,
         }
     try:
-        if op == "labs" and not params.keys() - _LAB_ARGS:
+        if (
+            section == "appointments"
+            and item.get("observed_empty") == section
+            and (
+                (op == "appointments" and not params)
+                or (op == "record" and not params.get("history"))
+            )
+        ):
+            result = {
+                "status": "unverified",
+                "instruction": "Check upcoming appointments directly in Maccabi Online.",
+            }
+        elif op == "labs" and not params.keys() - _LAB_ARGS:
             result = search_labs(stored=item["rows"], **params)
         elif op == "record":
             result = _records(item, **params)

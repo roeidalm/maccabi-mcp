@@ -297,12 +297,13 @@ class Portal:
                 and key != "CREDENTIALS_DIRECTORY"
             },
         )
-        page = self.page = await self.browser.new_page(
+        context = await self.browser.new_context(
             locale="he-IL",
             timezone_id="Asia/Jerusalem",
             accept_downloads=False,
             service_workers="block",
         )
+        page = self.page = await context.new_page()
         page.set_default_timeout(10000)
         self.deadline = monotonic() + 180
         response = await page.goto(HOME, wait_until="domcontentloaded", timeout=45000)
@@ -523,12 +524,24 @@ class Portal:
             }:
                 result = await online.collect(self, "labs")
                 return {**search_labs(pages=result["rows"], **params), "limited": True}
-            if op == "record" and params.get("section") in online.SUPPORTED_CARDS:
+            if op == "record" and (
+                params.get("section") in online.SUPPORTED_CARDS
+                or params.get("section") == "imaging"
+            ):
                 limit = params["limit"]
                 contains = params["contains"]
                 if not 1 <= limit <= 30 or len(contains) > 100:
                     raise PortalError("invalid_filter")
                 result = await online.collect(self, params["section"])
+                if result.get("observed_empty") == params["section"]:
+                    return {
+                        "status": "unverified"
+                        if params["section"] == "appointments"
+                        else "no_matching_visible_rows",
+                        "empty_scope": records.EMPTY_SCOPES[params["section"]],
+                        "rows": [],
+                        "limited": True,
+                    }
                 rows = [r for r in result["rows"] if contains.casefold() in r.casefold()]
                 return {
                     "status": "ok" if rows else "no_matching_visible_rows",
@@ -614,6 +627,18 @@ class Portal:
         try:
             if op == "archive_status":
                 return records.status()
+            if op in {"list_documents", "read_document_chunk"}:
+                from . import documents
+
+                if op == "list_documents" and not params.keys() - {"section", "offset", "limit"}:
+                    return documents.list_documents(**params)
+                if (
+                    op == "read_document_chunk"
+                    and "document_id" in params
+                    and not params.keys() - {"document_id", "offset", "size"}
+                ):
+                    return documents.read_document_chunk(**params)
+                return {"status": "invalid_input"}
             if op in {"labs", "record", "appointments"}:
                 params = params.copy()
                 source = params.pop("source", "auto")
@@ -693,9 +718,45 @@ class Portal:
                 return self.last[1]
             if self.pending:
                 return {"status": "review_in_progress"}
+            if op in {"save_lab_report", "save_attachment"}:
+                from . import attachments, imaging, reports, visits
+
+                if op == "save_lab_report" and not params:
+                    report = await reports.save_lab_report(self)
+                elif op == "save_attachment" and params.keys() == {"section", "index"}:
+                    if params["section"] == "imaging":
+                        report = await imaging.save_attachment(self, params["index"])
+                    elif params["section"] == "visits":
+                        report = await visits.save_attachment(self, params["index"])
+                    else:
+                        report = await attachments.save_attachment(self, **params)
+                else:
+                    return {"status": "invalid_input"}
+                if report["status"] in {"archive_owner_mismatch", "profile_unverified"}:
+                    await self.close()
+                elif report["status"] == "ok":
+                    self.deadline = monotonic() + IDLE_SECONDS
+                return report
+            if op == "history_step":
+                from . import history
+
+                if not archive.configured():
+                    return {"status": "archive_disabled"}
+                if params.keys() != {"index"}:
+                    return {"status": "invalid_input"}
+                return await history.history_step(self, params["index"])
             if op == "sync":
                 return await self.sync(params.get("section"))
-            result = await self.private(op, params)
+            if op == "clinic_slots":
+                from . import availability
+
+                if params.keys() != {"doctor_key", "doctor"}:
+                    return {"status": "invalid_input"}
+                result = await availability.clinic_slots(self, **params)
+                if result.get("status") == "profile_unverified":
+                    await self.close()
+            else:
+                result = await self.private(op, params)
             # The expiry task shares our lock. Never return data from a request
             # that ran past the deadline, even if the tab still looks signed in.
             if monotonic() >= self.deadline:
