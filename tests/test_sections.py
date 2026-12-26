@@ -1,5 +1,6 @@
 """Offline navigation and privacy checks against synthetic HTML only."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -233,3 +234,159 @@ async def test_phone_challenge_is_not_assumed_from_method_click(page):
     assert (await portal.signin.challenge(page, "push"))["status"] == "approve_on_phone"
     await page.set_content("<h1>הקלידו את הקוד</h1>" + '<input maxlength="1">' * 6)
     assert (await portal.signin.challenge(page, "push"))["status"] == "otp_required"
+
+
+async def test_otp_clicks_labeled_arrow_not_resend(page):
+    await page.goto("https://mac.maccabi4u.co.il/login")
+    p = portal.Portal()
+    p.page = page
+    await page.set_content(
+        """<form><span>מה הקוד שקיבלת?</span>"""
+        + '<input maxlength="1">' * 6
+        + """
+        <button type="button" aria-label="המשך" onclick="document.title='verified'"><svg></svg></button>
+        <button type="button" onclick="document.title='resent'">שלחו לי שוב</button></form>"""
+    )
+    assert (await p.otp("0" * 6))["step"] == "verification_button"
+    assert await page.title() == "verified"
+
+
+async def test_otp_skips_offsite_form_and_reports_failure_without_private_text(page):
+    await page.goto("https://mac.maccabi4u.co.il/login")
+    p = portal.Portal()
+    p.page = page
+    await page.set_content("""<form action="https://example.invalid/">
+      <input autocomplete="one-time-code"><button type="submit" aria-label="כניסה"></button></form>""")
+    assert await portal.signin.code_fields(page) is None
+    assert await portal.signin.verify_button(page, None) is None
+    await page.set_content("<span>הקוד שהוזן שגוי private-text</span>")
+    p.deadline = portal.monotonic() + 20
+    assert (await p.wait_for_profile()) == {"status": "code_rejected"}
+    assert p.page is None
+
+
+async def test_sms_form_identifies_icon_with_hidden_label_and_ignores_resend(page):
+    await page.goto("https://mac.maccabi4u.co.il/login")
+    await page.set_content("""<form><input autocomplete="one-time-code">
+      <button type="button">שלחו לי שוב</button>
+      <button type="submit" aria-label="מעבר לשלב הבא"><svg/></button></form>""")
+    fields = await portal.signin.code_fields(page)
+    button = await portal.signin.verify_button(page, fields)
+    assert await button.get_attribute("type") == "submit"
+    await button.evaluate("el => el.ariaLabel = 'שלחו לי שוב'")
+    with pytest.raises(portal.PortalError, match="ambiguous_verification_button"):
+        await portal.signin.verify_button(page, fields)
+
+
+async def test_desktop_sms_confirms_once_without_triggering_an_unrelated_icon(page):
+    await page.goto("https://mac.maccabi4u.co.il/login")
+    p = portal.Portal()
+    p.page = page
+    await page.set_content("""<main>
+    <button type="button" onclick="document.title+='change'">לשלוח למספר אחר</button>
+    <div class="otpForm">
+      <input id="otp-input" type="text" maxlength="6" autocomplete="one-time-code"
+             oninput="document.getElementById('sendOtp').disabled=this.value.length!==6">
+      <button id="sendOtp" aria-label="שלח קוד" disabled onclick="document.title+='verified'"></button>
+    </div>
+    <button onclick="document.title+='unrelated'">המשך</button>
+    <button id="sendOtpMobile" hidden onclick="document.title+='mobile'">המשך</button>
+    <button onclick="document.title+='resend'">תשלחו לי שוב</button>
+    <button onclick="document.title+='other'"><img alt="" /></button></main>""")
+    assert (await portal.signin.challenge(page, "sms"))["status"] == "otp_required"
+    result = await p.otp("0" * 6)
+    assert result.get("step") == "verification_button"
+    assert await page.title() == "verified"
+    with pytest.raises(portal.PortalError, match="invalid_otp_state"):
+        await p.otp("0" * 6)
+    assert await page.title() == "verified"
+
+
+async def test_sms_never_guesses_an_icon_or_uses_an_unrelated_send_button(page):
+    await page.goto("https://mac.maccabi4u.co.il/login")
+    await page.set_content("""<div class="otpForm">
+      <input id="otp-input" maxlength="6" autocomplete="one-time-code">
+      <button id="sendOtp" aria-label="שלח שוב"></button></div>
+      <button><svg></svg></button><button aria-label="שלח קוד"></button>""")
+    fields = await portal.signin.code_fields(page)
+    assert await portal.signin.verify_button(page, fields) is None
+    await page.locator("#sendOtp").evaluate(
+        "el=>{el.ariaLabel='שלח קוד'; document.body.appendChild(el)}"
+    )
+    assert await portal.signin.verify_button(page, fields) is None
+
+
+async def test_profile_anchor_and_no_false_match_for_link_to_my_details(page):
+    await page.set_content('<header><a role="button">הצג פרטים של:<br>Example</a></header>')
+    assert await portal.active_profile(page) == "Example"
+    await page.set_content('<header><a role="button">הצג פרטים שלי</a></header>')
+    assert await portal.active_profile(page) is None
+
+
+async def test_incorrect_code_is_recognized_without_exporting_site_text(page):
+    await page.goto("https://mac.maccabi4u.co.il/login")
+    await page.set_content("<p>זה לא הקוד ששלחנו, אפשר לנסות שוב</p><p>private-text</p>")
+    assert await portal.signin.login_issue(page) == "code_rejected"
+
+
+async def test_verification_control_cannot_initiate_an_sms(page):
+    await page.goto("https://mac.maccabi4u.co.il/login")
+    await page.set_content("""<div class="otpForm">
+        <input disabled id="otp-input" autocomplete="one-time-code">
+        <button id="sendOtp" aria-label="שלח קוד" onclick="document.title='clicked'"></button>
+    </div>""")
+    with pytest.raises(portal.PortalError, match="sms_screen_unrecognized"):
+        await portal.signin.challenge(page, "sms", timeout=0.5)
+    assert not await page.title()
+
+
+async def test_desktop_sms_to_encrypted_offline_lab_lookup(page, tmp_path, monkeypatch):
+    """Use real selectors, collector and storage with all browser requests intercepted."""
+    for name, path in [
+        ("MACCABI_ARCHIVE_DIR", tmp_path / "private"),
+        ("CREDENTIALS_DIRECTORY", tmp_path / "keys"),
+    ]:
+        path.mkdir(mode=0o700)
+        monkeypatch.setenv(name, str(path))
+    key = tmp_path / "keys" / "maccabi-archive-key"
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o400)
+    header = '<header><button aria-label="הצג פרטים של">Example</button></header>'
+    login = "https://mac.maccabi4u.co.il/login"
+    pages = {
+        login: f"""<div class="otpForm"><input id="otp-input" autocomplete="one-time-code"
+            maxlength="6"><button aria-label="שלח קוד" id="sendOtp"
+            onclick="location.href='{portal.HOME}'"></button></div>""",
+        portal.HOME: header + '<a href="/synthetic">תוצאות בדיקות</a>',
+        portal.HOME + "synthetic": header
+        + """<main><h1>תוצאות בדיקות</h1><table>
+          <tr><th>שם הבדיקה</th><th>תאריך</th><th>תוצאה</th></tr>
+          <tr><td>B12</td><td>12/01/2024</td><td>120</td></tr></table></main>""",
+    }
+    await page.route(
+        "**/*",
+        lambda route: route.fulfill(
+            content_type="text/html; charset=utf-8", body=pages.get(route.request.url, "")
+        ),
+    )
+    await page.goto(login)
+    service = portal.Portal()
+    service.account = portal.records.account_binding("0" * 9)
+    service.page = page
+    service.deadline = portal.monotonic() + 60
+    assert (await service.dispatch("otp", {"code": "0" * 6}))["step"] == "verification_button"
+    assert (await service.dispatch("wait", {}))["status"] == "profile_review_required"
+    profile = await service.dispatch("profile", {})
+    assert profile["profile"] == "Example"
+    assert (await service.dispatch("bind", {"binding": profile["binding"]}))[
+        "status"
+    ] == "connected"
+    report = await service.dispatch("sync", {"section": "labs"})
+    assert report["stored_rows"] == 1
+    await service.dispatch("logout", {})
+    data = (tmp_path / "private" / "snapshot.enc").read_bytes()
+    assert b"Example" not in data and b"2024-01-12" not in data
+    offline = portal.Portal()
+    result = await offline.dispatch("labs", {"query": "B12"})
+    assert result["latest"]["date"] == "2024-01-12"
+    assert offline.page is None

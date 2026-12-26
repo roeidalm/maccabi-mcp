@@ -90,20 +90,20 @@ async def active_profile(page):
     """Only read a selected member control. Never infer identity from other records."""
     if not on_host(page, PORTAL):
         return None
-    labels = await page.evaluate("""() => {
+    labels = await page.evaluate(r"""() => {
       const labels = new Set();
       const add = value => {
-        const text = (value || '').trim().replace(/^הצג פרטים של[: ]*/, '').trim();
-        if (text && text.length <= 80 && !text.includes('\\n')) labels.add(text);
+        const text = (value || '').trim().replace(/^הצג\s+פרטים\s+של(?:[:\s]+|$)/, '').trim();
+        if (text && text.length <= 80 && !text.includes('\n')) labels.add(text);
       };
-      const selector = 'select,button,[role=combobox],[aria-haspopup]';
+      const selector = 'select,button,a,[role=button],[role=combobox],[aria-haspopup],[aria-expanded]';
       for (const el of document.querySelectorAll(selector)) {
         if (!el.checkVisibility({visibilityProperty:true, opacityProperty:true}) ||
             el.closest('[aria-hidden=true],[inert]')) continue;
         const hint = [el.ariaLabel, el.title, el.innerText, el.previousElementSibling?.innerText,
                       ...[...(el.labels || [])].map(e => e.innerText)];
-        if (!hint.some(t => t?.trim().startsWith('הצג פרטים של'))) continue;
-        add(el.selectedOptions?.[0]?.text || el.value || el.innerText);
+        if (!hint.some(t => /^הצג\s+פרטים\s+של(?:[:\s]|$)/.test(t?.trim()))) continue;
+        add(el.selectedOptions?.[0]?.text || el.innerText || el.ariaLabel);
       }
       for (const label of document.querySelectorAll('label,span,div,p')) {
         if (!label.checkVisibility({visibilityProperty:true, opacityProperty:true}) ||
@@ -247,9 +247,11 @@ class Portal:
         self.deadline = 0
         self.profile = self.binding = self.account = None
         self.active = False
+        self.otp_submitted = False
 
     async def close(self):
         self.active = False
+        self.otp_submitted = False
         self.account = None
         self.profile = self.binding = self.pending = self.last = self.page = None
         self.deadline = 0
@@ -320,7 +322,12 @@ class Portal:
         return await signin.challenge(page, method)
 
     async def otp(self, code: str):
-        if not self.page or self.active or not re.fullmatch("[0-9]{4,8}", code):
+        if (
+            not self.page
+            or self.active
+            or self.otp_submitted
+            or not re.fullmatch("[0-9]{4,8}", code)
+        ):
             raise PortalError("invalid_otp_state")
         page = self.page
         await require_login_page(page)
@@ -329,20 +336,36 @@ class Portal:
             raise PortalError("unsupported_otp_layout")
         await require_login_page(page)
         count = await fields.count()
+        if count == 1 and await fields.get_attribute("id") == "otp-input" and len(code) != 6:
+            raise PortalError("invalid_otp_state")
+        # Some layouts auto-submit on the last digit. A second owner request
+        # must never type again, even if the response was lost or delayed.
+        self.otp_submitted = True
         if count == 1:
-            await fields.fill(code)
+            await fields.fill("")
+            await fields.press_sequentially(code, delay=55)
         elif count == len(code) and await fields.first.get_attribute("maxlength") == "1":
             for i, digit in enumerate(code):
                 await require_login_page(page)
-                await fields.nth(i).fill(digit)
+                await fields.nth(i).press(digit)
         else:
             raise PortalError("unsupported_otp_layout")
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(1)
         if on_host(page, AUTH) and await signin.code_fields(page):
             await require_login_page(page)
-            button = await visible(page, ("כניסה", "אישור", "המשך", "כניסה לאזור האישי"))
-            if button and await button.evaluate("el => !!el.closest('button')"):
+            problem = await signin.login_issue(page)
+            if problem:
+                await self.close()
+                return {"status": problem}
+            button = await signin.verify_button(page, fields)
+            if button:
+                if not await fields.evaluate_all(
+                    "(els, expected) => els.map(el => el.value).join('') === expected", code
+                ):
+                    raise PortalError("incomplete_code_entry")
+                await require_login_page(page)
                 await button.click()
+                return {"status": "verifying", "step": "verification_button"}
         return {"status": "verifying"}
 
     async def verify(self):
@@ -393,6 +416,8 @@ class Portal:
         # Observe the existing page only; never reload it or resend a challenge.
         stop = min(monotonic() + 90, self.deadline)
         saw_portal = False
+        auth_error = None
+        next_check = 0.0
         while monotonic() < stop and not self.page.is_closed():
             if on_host(self.page, PORTAL):
                 saw_portal = True
@@ -402,9 +427,20 @@ class Portal:
                     self.binding = secrets.token_hex(16)
                     self.deadline = monotonic() + 120
                     return {"status": "profile_review_required"}
+            elif on_host(self.page, AUTH) and monotonic() > next_check:
+                next_check = monotonic() + 2
+                with suppress(Error):
+                    auth_error = await signin.login_issue(self.page)
+                    if auth_error:
+                        break
             await asyncio.sleep(0.5)
+        status = "profile_not_recognized" if saw_portal else "login_timed_out"
+        if not saw_portal and on_host(self.page, AUTH):
+            with suppress(Error):
+                if await signin.code_fields(self.page):
+                    status = "still_on_code_screen"
         await self.close()
-        return {"status": "profile_not_recognized" if saw_portal else "login_timed_out"}
+        return {"status": auth_error or status}
 
     async def start_login(self, ident: str | None, method: str):
         # Called under the service lock. A second CLI may have completed login
