@@ -70,11 +70,19 @@ async def login(args):
     if state["status"] == "connected":
         return 0
     if state["status"] == "otp_required":
+        if not sys.stdin.isatty():
+            print("Finish verification in the private owner console.")
+            return 1
         state = await owner("otp", code=getpass("Maccabi one-time code (hidden): ").strip())
         if state["status"] != "verifying":
             show(state)
             return 1
-    if state["status"] not in ("verifying", "finish_in_browser", "approve_on_phone"):
+    if state["status"] not in (
+        "verifying",
+        "finish_in_browser",
+        "approve_on_phone",
+        "awaiting_phone_redirect",
+    ):
         return 1
     state = await owner("wait")
     show(state)

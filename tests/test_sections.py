@@ -195,3 +195,41 @@ async def test_active_browser_reused_across_reads_until_site_logout(page, monkey
     result = await p.dispatch("labs", {"query": "B12"})
     assert result["status"] == "login_required" and "latest" not in result
     assert p.page is None and not p.profile
+
+
+async def test_sms_request_confirmation_and_verified_code_target(page):
+    await page.goto("https://mac.maccabi4u.co.il/login")
+    p = portal.Portal()
+    p.page = page
+    await page.set_content("""<button onclick="this.disabled=true; document.querySelector('input').hidden=false">שליחת קוד</button>
+        <input autocomplete="one-time-code" hidden>""")
+    assert await portal.signin.challenge(page, "sms", timeout=2) == {"status": "otp_required"}
+    assert await page.locator("button").is_disabled()
+    assert await p.otp("0" * 6) == {"status": "verifying"}
+    assert await page.locator("input").input_value() == "0" * 6
+
+
+async def test_sms_never_uses_identifier_or_phone_or_sends_twice(page):
+    await page.goto("https://mac.maccabi4u.co.il/login")
+    p = portal.Portal()
+    p.page = page
+    await page.set_content("""<span>קוד שנשלח</span><input aria-label="מספר תעודת זהות" maxlength="6">
+        <button onclick="this.dataset.count=1+Number(this.dataset.count||0)">שליחת קוד</button>""")
+    with pytest.raises(portal.PortalError, match="unsupported_otp_layout"):
+        await p.otp("0" * 6)
+    with pytest.raises(portal.PortalError, match="sms_screen_unrecognized"):
+        await portal.signin.challenge(page, "sms", timeout=1.1)
+    assert await page.locator("button").get_attribute("data-count") == "1"
+    assert await page.locator("input").input_value() == ""
+
+
+async def test_phone_challenge_is_not_assumed_from_method_click(page):
+    await page.goto("https://mac.maccabi4u.co.il/login")
+    await page.set_content("<h1>בחירת אופן ההזדהות</h1>")
+    assert (await portal.signin.challenge(page, "push", timeout=0.2))[
+        "status"
+    ] == "awaiting_phone_redirect"
+    await page.set_content("<h1>אשרו את ההודעה</h1>")
+    assert (await portal.signin.challenge(page, "push"))["status"] == "approve_on_phone"
+    await page.set_content("<h1>הקלידו את הקוד</h1>" + '<input maxlength="1">' * 6)
+    assert (await portal.signin.challenge(page, "push"))["status"] == "otp_required"

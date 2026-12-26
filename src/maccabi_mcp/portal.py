@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import Error, Page, async_playwright
 
-from . import actions, archive, collector, records, vault
+from . import actions, archive, collector, records, signin, vault
 from .labs import search_labs
 
 # Local inactivity budget only. No request is ever made to keep a portal session alive.
@@ -312,19 +312,22 @@ class Portal:
         await page.get_by_role("button", name="המשך", exact=True).click()
         if method == "browser":
             return {"status": "finish_in_browser"}
-        label = "כניסה מהירה ומאובטחת" if method == "push" else "קוד חד-פעמי ב-SMS"
-        button = page.get_by_role("button", name=re.compile(re.escape(label)))
+        label = r"כניסה מהירה ומאובטחת" if method == "push" else r"קוד.{0,25}SMS"
+        button = page.get_by_role("button", name=re.compile(label, re.IGNORECASE))
         await button.wait_for(timeout=18000)
         await require_login_page(page)
         await button.click()
-        return {"status": "approve_on_phone" if method == "push" else "otp_required"}
+        return await signin.challenge(page, method)
 
     async def otp(self, code: str):
         if not self.page or self.active or not re.fullmatch("[0-9]{4,8}", code):
             raise PortalError("invalid_otp_state")
         page = self.page
         await require_login_page(page)
-        fields = page.locator("input:visible:not([type=hidden]):not([disabled]):not([readonly])")
+        fields = await signin.code_fields(page)
+        if fields is None:
+            raise PortalError("unsupported_otp_layout")
+        await require_login_page(page)
         count = await fields.count()
         if count == 1:
             await fields.fill(code)
@@ -335,7 +338,8 @@ class Portal:
         else:
             raise PortalError("unsupported_otp_layout")
         await asyncio.sleep(0.6)
-        if on_host(page, AUTH):
+        if on_host(page, AUTH) and await signin.code_fields(page):
+            await require_login_page(page)
             button = await visible(page, ("כניסה", "אישור", "המשך", "כניסה לאזור האישי"))
             if button and await button.evaluate("el => !!el.closest('button')"):
                 await button.click()
