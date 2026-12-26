@@ -390,3 +390,92 @@ async def test_desktop_sms_to_encrypted_offline_lab_lookup(page, tmp_path, monke
     result = await offline.dispatch("labs", {"query": "B12"})
     assert result["latest"]["date"] == "2024-01-12"
     assert offline.page is None
+
+
+async def test_signed_in_dashboard_and_encrypted_cards(page, tmp_path, monkeypatch):
+    for setting, dirname in [("MACCABI_ARCHIVE_DIR", "data"), ("CREDENTIALS_DIRECTORY", "keys")]:
+        directory = tmp_path / dirname
+        directory.mkdir(mode=0o700)
+        monkeypatch.setenv(setting, str(directory))
+    key = tmp_path / "keys" / "maccabi-archive-key"
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o400)
+    ident = "0" * 9
+    shell = """
+        <header><a class="Logout__iconText" href="/exit">התנתקות</a></header>
+        <span class="TimeGreetingText-module__name">Example</span>
+        <button class="Navigation__buttonExpand" onclick="document.querySelector('nav').hidden=false">תיק רפואי</button>
+        <nav hidden>
+            <a class="Navigation__navLink" href="/lab">תוצאות בדיקות</a>
+            <a class="Navigation__navLink" href="/history">סיכומי ביקור</a>
+        </nav>"""
+    labs = f"""<main class="TestsResults__wrap___test"><h1>תוצאות בדיקות</h1>
+        <ul class="TestsResults__tabsWrap">
+          <li><a href="#" onclick="this.parentNode.className='active';document.getElementById('badge').hidden=false">תוצאות מעבדה אחרונות</a></li>
+        </ul>
+        <div id="badge" class="AddNameAndId__wrapFromLobby" hidden>
+          <span class="AddNameAndId__memberID">{ident}</span>
+          <span class="AddNameAndId__memberName">Example</span>
+        </div>
+        <div class="Results__lasttests"><article class="ResultsRow__testItemLine">
+           <div class="ResultsRow__tNameNdate"><span class="ResultsRow__bold500">B12</span>
+           <span class="ResultsRow__labDate">01/01/24</span></div>
+        </article></div></main>"""
+    history = """<div class="App__inner___test">
+        <h1>סיכומי ביקור</h1>
+        <div class="PastVisitsTimeline__lazyLoadingList"><div class="module__listitem">
+         <div class="module__SideStripe color-0"></div><div>Example</div>
+         <span>Example visit on 01/01/24</span><button>IGNORED</button>
+        </div></div></div>"""
+    pages = {
+        portal.HOME: shell,
+        portal.HOME + "lab": shell + labs,
+        portal.HOME + "history": shell + history,
+    }
+    await page.route(
+        "**/*",
+        lambda r: r.fulfill(
+            content_type="text/html; charset=utf-8", body=pages.get(r.request.url, "")
+        ),
+    )
+    await page.goto(portal.HOME)
+    service = portal.Portal()
+    service.page = page
+    service.deadline = portal.monotonic() + 120
+    service.account = portal.records.account_binding(ident)
+    assert (await service.dispatch("wait", {}))["status"] == "profile_review_required"
+    assert (await service.dispatch("sync", {"section": "labs"}))[
+        "status"
+    ] == "profile_review_required"
+    profile = await service.dispatch("profile", {})
+    assert profile["profile"] == "Example" and ident not in str(profile)
+    assert (await service.dispatch("bind", {"binding": profile["binding"]}))[
+        "status"
+    ] == "connected"
+    for section in ("labs", "visits"):
+        receipt = await service.dispatch("sync", {"section": section})
+        assert receipt["status"] == "limited" and receipt["stored_rows"] == 1
+    assert (await service.dispatch("sync", {"section": "appointments"}))["status"] == "unreadable"
+    assert (await service.dispatch("labs", {"source": "portal", "query": "B12"}))["limited"]
+    pages[portal.HOME + "history"] = shell + history.replace("color-0", "color-1")
+    assert (await service.dispatch("sync", {"section": "visits"}))["status"] == "unreadable"
+    assert (await service.dispatch("record", {"section": "visits"}))["rows"] == [
+        "Example visit on 01/01/24"
+    ]
+    await page.locator(".AddNameAndId__memberID").evaluate("el=>el.innerText='1'.repeat(9)")
+    assert (await service.dispatch("status", {}))["status"] == "login_required"
+    assert (await portal.Portal().dispatch("labs", {"query": "B12"}))["latest"][
+        "date"
+    ] == "2024-01-01"
+
+
+async def test_dashboard_wont_open_foreign_or_ambiguous_targets(page):
+    for html in (
+        '<a href="https://example.invalid/">Open</a>',
+        "<a hidden>Open</a>",
+        "<button>Open</button>" * 2,
+    ):
+        await page.set_content(html)
+        with pytest.raises(portal.PortalError, match="unsafe_or_ambiguous_control"):
+            await portal.online._click(page, page.locator("a:visible,button:visible"))
+        assert page.url == portal.HOME

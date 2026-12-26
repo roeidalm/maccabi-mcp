@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import Error, Page, async_playwright
 
-from . import actions, archive, collector, records, signin, vault
+from . import actions, archive, collector, online, records, signin, vault
 from .labs import search_labs
 
 # Local inactivity budget only. No request is ever made to keep a portal session alive.
@@ -247,10 +247,12 @@ class Portal:
         self.deadline = 0
         self.profile = self.binding = self.account = None
         self.active = False
+        self.dashboard = False
         self.otp_submitted = False
 
     async def close(self):
         self.active = False
+        self.dashboard = False
         self.otp_submitted = False
         self.account = None
         self.profile = self.binding = self.pending = self.last = self.page = None
@@ -369,6 +371,12 @@ class Portal:
         return {"status": "verifying"}
 
     async def verify(self):
+        if self.dashboard:
+            return bool(
+                self.page
+                and self.profile
+                and await online.verified_member(self.page, self.account) == self.profile
+            )
         return bool(self.page and self.profile and await active_profile(self.page) == self.profile)
 
     def session_info(self) -> dict:
@@ -413,16 +421,32 @@ class Portal:
         if self.binding:
             return {"status": "profile_review_required"}
         # A redirect can return to the portal before the profile selector renders.
-        # Observe the existing page only; never reload it or resend a challenge.
+        # Never reload the login screen or resend a challenge. The dashboard
+        # displays a greeting only. Its read-only lab tab has the member ID.
         stop = min(monotonic() + 90, self.deadline)
         saw_portal = False
+        tried_dashboard = False
         auth_error = None
         next_check = 0.0
         while monotonic() < stop and not self.page.is_closed():
             if on_host(self.page, PORTAL):
                 saw_portal = True
                 with suppress(Error):
-                    self.profile = await active_profile(self.page)
+                    if (
+                        self.account
+                        and not tried_dashboard
+                        and await online.has_dashboard(self.page)
+                    ):
+                        tried_dashboard = True
+                        self.dashboard = True
+                        try:
+                            self.profile = await online.open_latest(self.page, self.account)
+                        except (Error, PortalError):
+                            self.profile = None
+                        if not self.profile:
+                            break
+                    elif not tried_dashboard:
+                        self.profile = await active_profile(self.page)
                 if self.profile and monotonic() < stop:
                     self.binding = secrets.token_hex(16)
                     self.deadline = monotonic() + 120
@@ -489,6 +513,30 @@ class Portal:
         return page
 
     async def private(self, op, params):
+        if self.dashboard:
+            if op == "labs" and not params.keys() - {
+                "query",
+                "date_from",
+                "date_to",
+                "limit",
+                "include_values",
+            }:
+                result = await online.collect(self, "labs")
+                return {**search_labs(pages=result["rows"], **params), "limited": True}
+            if op == "record" and params.get("section") in online.SUPPORTED_CARDS:
+                limit = params["limit"]
+                contains = params["contains"]
+                if not 1 <= limit <= 30 or len(contains) > 100:
+                    raise PortalError("invalid_filter")
+                result = await online.collect(self, params["section"])
+                rows = [r for r in result["rows"] if contains.casefold() in r.casefold()]
+                return {
+                    "status": "ok" if rows else "no_matching_visible_rows",
+                    "rows": rows[:limit],
+                    "truncated": True,
+                    "limited": True,
+                }
+            raise PortalError("section_unavailable")
         if op == "record":
             section = params["section"]
             if section in {"labs", "schedule", "message"}:
@@ -545,7 +593,8 @@ class Portal:
         data = records.check_profile(self.account, self.profile)
         try:
             async with asyncio.timeout(110):
-                result = await collector.collect(self, section)
+                reader = online if self.dashboard else collector
+                result = await reader.collect(self, section)
                 if not self.active or not await self.verify() or monotonic() >= self.deadline:
                     raise PortalError("profile_unverified")
         except PortalError as exc:
@@ -575,6 +624,9 @@ class Portal:
                 if op == "record" and (params.pop("offset", 0) or params.pop("history", False)):
                     return {"status": "archive_only_option"}
             if op == "logout":
+                if self.dashboard and self.page:
+                    with suppress(Error, PortalError):
+                        await online.logout(self.page)
                 await self.close()
                 return {"status": "closed"}
             if op == "vault_check":
