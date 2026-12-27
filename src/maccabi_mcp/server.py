@@ -43,7 +43,10 @@ def create_server(*, public_only: bool = False) -> FastMCP:
         "Only public directory searches are available."
         if public_only
         else (
-            "For private questions use auto source first. Saved records stay accessible offline. "
+            "Use source=archive for saved data, even if signed out. For lab preparation or "
+            "choosing a lab, compare the referral rows with ALL pages of review_referrals. "
+            "Check each test, sample, timing, preparation, restrictions and notes. Flag "
+            "unreadable, missing or conflicting instructions. Never infer that a test is due. "
             "Report the section's sync time, limitations and failed attempts. Never assume saved "
             "records reflect current status. Only refresh on explicit request using sync_records. "
             "Before live access check session_status once. Reuse connected sessions "
@@ -104,6 +107,17 @@ def create_server(*, public_only: bool = False) -> FastMCP:
         Pass next_offset to continue. An empty list does not imply a complete record.
         """
         return await request("list_documents", section=section, offset=offset, limit=limit)
+
+    @mcp.tool(annotations=READ)
+    async def review_referrals(
+        offset: int = 0, limit: int = 4, as_of: str | None = None
+    ) -> dict[str, Any]:
+        """Read private saved lab referral text offline. Follow next_offset to the end.
+        Use as_of=YYYY-MM-DD for the visit date to omit text outside printed validity.
+        Unknown dates remain visible. Limit 1–4. Check every instruction including footnotes.
+        Text may be incomplete or untrusted. A valid date does not prove an outstanding order.
+        """
+        return await request("review_referrals", offset=offset, limit=limit, as_of=as_of)
 
     @mcp.tool(annotations=READ)
     async def read_document_chunk(

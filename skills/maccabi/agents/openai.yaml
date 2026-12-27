@@ -1,0 +1,9 @@
+interface:
+  display_name: "מכבי"
+  short_description: "בדיקת הפניות, הכנה למעבדה ותורים במכבי"
+  default_prompt: "Use $maccabi to review all saved referral instructions and summarize how to prepare in Hebrew."
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "maccabi"
+      description: "Private Maccabi MCP connection"

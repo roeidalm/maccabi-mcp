@@ -12,6 +12,9 @@ dist/
 .env*
 .envrc
 .private/
+/.codex/
+/.openclaw*/
+/.hermes/
 .session/
 state/
 *.csv

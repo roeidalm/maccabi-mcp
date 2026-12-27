@@ -25,6 +25,7 @@ async def test_no_authorization_or_general_browser_tools():
         "sync_records",
         "find_lab_results",
         "list_documents",
+        "review_referrals",
         "read_document_chunk",
         "read_record",
         "list_appointments",
@@ -109,6 +110,9 @@ async def test_socket_boundaries(daemon):
     for op in ("labs", "record", "message", "book", "appointments"):
         assert (await ipc.request(op))["status"] == "login_required"
     assert (await ipc.request("approve"))["status"] == "unsupported"
+    assert (await ipc.request("review_referrals"))["status"] == "archive_disabled"
+    assert (await ipc.request("review_referrals", file="ignored"))["status"] == "invalid_input"
+    assert (await ipc.request("review_referrals", owner=True))["status"] == "unsupported"
     assert (await ipc.request("logout", owner=True))["status"] == "closed"
     for target, op in (
         ("tools.sock", "approve"),
@@ -124,6 +128,28 @@ async def test_socket_boundaries(daemon):
         assert reply["status"] == "invalid_request"
         writer.close()
         await writer.wait_closed()
+
+
+async def test_review_referrals_uses_archive_when_disconnected(monkeypatch):
+    from maccabi_mcp import referrals, server
+
+    session = portal.Portal()
+    sent = []
+
+    async def dispatch(operation, **arguments):
+        return await session.dispatch(operation, arguments)
+
+    def review(**kwargs):
+        sent.append(kwargs)
+        return {"status": "empty"}
+
+    monkeypatch.setattr(server, "request", dispatch)
+    monkeypatch.setattr(referrals, "review_referrals", review)
+    args = {"offset": 4, "limit": 2, "as_of": "2030-02-01"}
+    _, result = await create_server().call_tool("review_referrals", args)
+    assert sent == [args]
+    assert result == {"status": "empty"}
+    assert session.session_info()["status"] == "login_required"
 
 
 async def test_session_review_lifecycle(monkeypatch):

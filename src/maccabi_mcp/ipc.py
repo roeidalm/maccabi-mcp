@@ -32,6 +32,7 @@ TOOLS = frozenset(
         "status",
         "archive_status",
         "list_documents",
+        "review_referrals",
         "read_document_chunk",
         "sync",
         "outcome",

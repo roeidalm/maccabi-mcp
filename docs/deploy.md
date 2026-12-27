@@ -19,6 +19,8 @@ sudo /usr/local/bin/maccabi-mcp status
 
 ## ארכיון מוצפן אופציונלי
 
+כדי לקרוא את [הנחיות ההפניות](skill.md) התקינו גם את `poppler-utils` בשירות הארכיון באמצעות `sudo apt-get install --no-install-recommends poppler-utils`. לקוחות מרוחקים אינם צריכים להתקין אותו.
+
 להפעלה חד־פעמית קראו את [הוראות הסנכרון והאחסון](archive.md). השימוש ב־`sudo /usr/local/sbin/maccabi-configure-archive` מפעיל מחדש את השירות ומעניק ללקוחות פרטיים גישה לרשומות מסונכרנות גם לאחר התנתקות ממכבי. אשף ההפעלה נפרד מהתקנת הקוד. אפשר להפעיל את הארכיון גם בלי 1Password.
 
 ## חיבור סוכן

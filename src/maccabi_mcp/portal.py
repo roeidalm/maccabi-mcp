@@ -627,6 +627,12 @@ class Portal:
         try:
             if op == "archive_status":
                 return records.status()
+            if op == "review_referrals":
+                from . import referrals
+
+                if params.keys() - {"offset", "limit", "as_of"}:
+                    return {"status": "invalid_input"}
+                return await asyncio.to_thread(referrals.review_referrals, **params)
             if op in {"list_documents", "read_document_chunk"}:
                 from . import documents
 
