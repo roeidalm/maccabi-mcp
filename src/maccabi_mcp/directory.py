@@ -9,6 +9,7 @@ import re
 import sys
 from datetime import date
 from pathlib import Path
+from time import monotonic
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from bs4 import BeautifulSoup, Tag
@@ -18,12 +19,17 @@ _FORM = "https://serguide.maccabi4u.co.il/heb/doctors/"
 _RESULTS = _FORM + "doctorssearchresults/"
 _INFO = _RESULTS + "doctorsinfopage/"
 _NAME = re.compile(r"""[א-תA-Za-z][א-תA-Za-z׳'״". -]{1,78}""")
+_TITLE = re.compile(r"""^(?:ד["״׳']?ר|פרופ[׳']?)\s+""")
+_CODE = re.compile("[0-9]{1,8}")
+# Only the latest public results page, never any submitted names or other query text.
+_recent: tuple[float, tuple[dict, ...]] = (0, ())
 _ALIASES = {
     "משפחה": "משפחה,פנימית וכללית",
     "עור": "עור ומין",
     "נשים": "גינקולוגיה/נשים",
     "אורטופדיה": "אורתופדיה",
     "תל אביב": "תל אביב - יפו",
+    "יפו": "תל אביב - יפו",
 }
 
 
@@ -128,59 +134,98 @@ def _resolve(value: str, choices: list[dict]) -> tuple[str | None, list[str]]:
         return re.sub(r"[\s,׳'״\"-]", "", text)
 
     query = normalized(_ALIASES.get(value, value))
-    matches = {}
+    if not query:
+        return None, []
+    matches = []
     for choice in choices:
         label, code = choice["V"], choice["K"]
+        if not isinstance(label, str) or not _CODE.fullmatch(str(code)):
+            continue
         if query == normalized(label):
-            return code, []
+            return str(code), []
         if query in normalized(label):
-            matches[label] = code
-    if len(matches) == 1:
-        return next(iter(matches.values())), []
-    return None, list(matches)[:10]
+            matches.append(label)
+    # A partial string can suggest an option, but never selects one remotely.
+    return None, matches[:10]
+
+
+def _local_matches(name: str, limit: int) -> dict:
+    def words(value: str) -> set[str]:
+        return set(re.findall("[א-תa-z]+", _TITLE.sub("", value).casefold()))
+
+    expires, listing = _recent
+    wanted = words(name)
+    doctors = (
+        [doc for doc in listing if wanted and wanted.issubset(words(doc["name"]))]
+        if expires > monotonic()
+        else []
+    )
+    if not doctors:
+        return {
+            "status": "refine_search",
+            "instruction": "Name filtering is local to one public results page. "
+            "Select a Hebrew city or specialty to narrow the directory.",
+            "doctors": [],
+        }
+    return {
+        "status": "ok",
+        "coverage": "Filtered locally on one recent public page. Verify live dates separately.",
+        "doctors": doctors[:limit],
+    }
 
 
 async def _search(page: Page, name: str, specialty: str, city: str, limit: int) -> dict:
+    global _recent
+    if not (specialty or city):
+        return _local_matches(name, limit)
     params = {"PageNumber": "1"}
-    if name:
-        params["DocName"] = name
-    if specialty or city:
-        response = await page.goto(_FORM, wait_until="domcontentloaded")
-        if response and response.status == 403:
-            return {"status": "directory_access_denied", "source": _FORM}
-        script = page.locator("xpath=//script[contains(., 'window.__INITIAL_STATE__')]").first
-        choices = _choices(await script.text_content() or "")
-        for field, query in (("City", city), ("Field", specialty)):
-            if not query:
-                continue
-            code, options = _resolve(query, choices[field])
-            if not code:
-                return {
-                    "status": "refine_search",
-                    "field": "city" if field == "City" else "specialty",
-                    "suggestions": options,
-                    "source": _FORM,
-                }
-            params[field] = code
+    response = await page.goto(_FORM, wait_until="domcontentloaded")
+    if response and response.status == 403:
+        return {"status": "directory_access_denied", "source": _FORM}
+    if page.url.split("?", 1)[0] != _FORM:
+        raise ValueError("Unexpected directory location")
+    script = page.locator("xpath=//script[contains(., 'window.__INITIAL_STATE__')]").first
+    choices = _choices(await script.text_content() or "")
+    for field, query in (("City", city), ("Field", specialty)):
+        if not query:
+            continue
+        code, options = _resolve(query, choices[field])
+        if not code:
+            return {
+                "status": "refine_search",
+                "field": "city" if field == "City" else "specialty",
+                "suggestions": options,
+                "source": _FORM,
+            }
+        params[field] = code
     url = _RESULTS + "?" + urlencode(params)
     response = await page.goto(url, wait_until="domcontentloaded")
     if response and response.status == 403:
         return {"status": "directory_access_denied", "source": _FORM}
     await page.locator(".docResualtWrap, h2[aria-live=polite]").first.wait_for()
-    if not page.url.startswith(_RESULTS):
+    if page.url.split("?", 1)[0] != _RESULTS:
         raise ValueError("Unexpected directory location")
-    return {**_parse_results(await page.content(), limit), "source": url}
+    result = _parse_results(await page.content(), 100)
+    _recent = (monotonic() + 300, tuple(result["doctors"]))
+    if name and result["doctors"]:
+        result = _local_matches(name, limit)
+    else:
+        result["doctors"] = result["doctors"][:limit]
+    return {**result, "source": url}
 
 
 async def search_doctors(
     name: str = "", specialty: str = "", city: str = "", limit: int = 10
 ) -> dict:
-    """Read up to ten results. Name means professional name only, in Hebrew."""
+    """Read up to ten results. Names only filter a recently fetched page locally."""
+    if any(not isinstance(q, str) for q in (name, specialty, city)):
+        return {"status": "invalid_query"}
     name, specialty, city = (" ".join(q.split()) for q in (name, specialty, city))
-    name = re.sub(r"""^(?:ד["״׳']?ר|פרופ[׳']?)\s+""", "", name)
+    name = _TITLE.sub("", name)
     specialty = re.sub(r"^(?:רופא|רופאת|רפואת)\s+", "", specialty)
     if (
-        not 1 <= limit <= 10
+        type(limit) is not int
+        or not 1 <= limit <= 10
         or not (name or specialty or city)
         or (name and not _NAME.fullmatch(name))
         or any(
@@ -192,6 +237,8 @@ async def search_doctors(
             "instruction": "Use a physician name, Hebrew "
             "specialty or city, and limit 1-10. Never provide patient details.",
         }
+    if not (specialty or city):
+        return _local_matches(name, limit)
     try:
         async with async_playwright() as p:
             channel = os.getenv("MACCABI_BROWSER_CHANNEL") or None

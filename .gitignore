@@ -56,3 +56,11 @@ maccabi-archive-key
 maccabi-op-token
 
 /requirements.txt
+
+# Operator-only deployment settings and identity bindings
+/deploy/household/config
+/deploy/household/tag
+/deploy/household/*.conf
+/deploy/household/*.route
+/deploy/household/*.local
+/deploy/household/*.d/

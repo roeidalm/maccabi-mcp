@@ -8,6 +8,7 @@ import re
 import secrets
 import sys
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
@@ -19,6 +20,7 @@ from .labs import search_labs
 
 # Local inactivity budget only. No request is ever made to keep a portal session alive.
 IDLE_SECONDS = 10 * 60
+DOCUMENT_SECONDS = 180
 HOME = "https://online.maccabi4u.co.il/"
 AUTH = "mac.maccabi4u.co.il"
 PORTAL = "online.maccabi4u.co.il"
@@ -91,10 +93,16 @@ async def active_profile(page):
     if not on_host(page, PORTAL):
         return None
     labels = await page.evaluate(r"""() => {
-      const labels = new Set();
-      const add = value => {
-        const text = (value || '').trim().replace(/^הצג\s+פרטים\s+של(?:[:\s]+|$)/, '').trim();
-        if (text && text.length <= 80 && !text.includes('\n')) labels.add(text);
+      // Deduplicate observations of the same control, never distinct members
+      // with the same display text. Refuse ambiguous choices even when hidden.
+      const labels = new Map();
+      const clean = value => (value || '').trim()
+          .replace(/^הצג\s+פרטים\s+של(?:[:\s]+|$)/, '').trim();
+      const comparable = value => clean(value).normalize('NFKC')
+          .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/\s+/g,' ');
+      const add = (el, value) => {
+        const text = clean(value);
+        if (text && text.length <= 80 && !text.includes('\n')) labels.set(el, text);
       };
       const selector = 'select,button,a,[role=button],[role=combobox],[aria-haspopup],[aria-expanded]';
       for (const el of document.querySelectorAll(selector)) {
@@ -103,7 +111,13 @@ async def active_profile(page):
         const hint = [el.ariaLabel, el.title, el.innerText, el.previousElementSibling?.innerText,
                       ...[...(el.labels || [])].map(e => e.innerText)];
         if (!hint.some(t => /^הצג\s+פרטים\s+של(?:[:\s]|$)/.test(t?.trim()))) continue;
-        add(el.selectedOptions?.[0]?.text || el.innerText || el.ariaLabel);
+        if (el.matches('select')) {
+          if (el.multiple || el.selectedOptions.length !== 1) return [];
+          const selected = comparable(el.selectedOptions[0].text);
+          if (!selected || [...el.options].filter(o => comparable(o.text) === selected).length !== 1)
+            return [];
+        }
+        add(el, el.selectedOptions?.[0]?.text || el.innerText || el.ariaLabel);
       }
       for (const label of document.querySelectorAll('label,span,div,p')) {
         if (!label.checkVisibility({visibilityProperty:true, opacityProperty:true}) ||
@@ -112,10 +126,10 @@ async def active_profile(page):
         const el = label.nextElementSibling;
         if (el?.checkVisibility({visibilityProperty:true, opacityProperty:true}) &&
             !el.closest('[aria-hidden=true],[inert]') && !el.querySelector('option,ul')) {
-          add(el.innerText);
+          add(el, el.innerText);
         }
       }
-      return [...labels];
+      return [...labels.values()];
     }""")
     return labels[0] if len(labels) == 1 else None
 
@@ -239,10 +253,20 @@ async def read_rows(page, contains: str, limit: int, *, section: str) -> dict:
     }
 
 
+@dataclass(repr=False)
+class DocumentAccess:
+    metadata: dict
+    owner: tuple[dict, str]
+    deadline: float
+    review_id: str | None
+    offset: int = 0
+
+
 class Portal:
     def __init__(self):
         self.playwright = self.browser = self.page = None
         self.pending = None
+        self.document: DocumentAccess | None = None
         self.last = None
         self.deadline = 0
         self.profile = self.binding = self.account = None
@@ -251,6 +275,7 @@ class Portal:
         self.otp_submitted = False
 
     async def close(self):
+        self.document = None
         self.active = False
         self.dashboard = False
         self.otp_submitted = False
@@ -267,6 +292,8 @@ class Portal:
             self.playwright = None
 
     async def expire(self):
+        if self.document and monotonic() >= self.document.deadline:
+            self.document = None
         if ((self.playwright or self.active or self.page) and monotonic() >= self.deadline) or (
             self.page and self.page.is_closed()
         ):
@@ -622,28 +649,111 @@ class Portal:
             self.deadline = monotonic() + IDLE_SECONDS
         return outcome
 
+    def _document(self, op, params):
+        """One owner-reviewed read, serialized by the service lock, including offline."""
+        from . import documents
+
+        key = params.get("document_id")
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
+            return {"status": "invalid_input"}
+        extra = params.keys() - {"document_id"}
+        if (
+            (op == "document_review" and extra)
+            or (op == "approve_document" and extra != {"review_id"})
+            or (op == "read_document_chunk" and extra - {"offset", "size"})
+        ):
+            return {"status": "invalid_input"}
+        if not archive.configured():
+            return {"status": "archive_disabled"}
+        # Validate the current authenticated index even across continuation reads.
+        # Do not open the PDF until the operator has approved this exact entry.
+        snapshot = records._read()
+        index = snapshot.get("documents", {}) if snapshot else {}
+        if not isinstance(index, dict):
+            self.document = None
+            raise archive.ArchiveError
+        item = index.get(key)
+        if item is None:
+            if self.document and self.document.metadata["document_id"] == key:
+                self.document = None
+            return {"status": "document_not_found"}
+        owner = (snapshot["account"], snapshot["profile"])
+        if not all(owner):
+            self.document = None
+            raise archive.ArchiveError
+        if self.document and self.document.owner != owner:
+            self.document = None
+        metadata = documents._metadata(key, item)
+        if (
+            self.document
+            and self.document.metadata["document_id"] == key
+            and self.document.metadata != metadata
+        ):
+            self.document = None
+        if op == "document_review":
+            review_id = secrets.token_hex(16)
+            self.document = DocumentAccess(
+                metadata, owner, monotonic() + DOCUMENT_SECONDS, review_id
+            )
+            return {"status": "review", "review_id": review_id, **metadata}
+        access = self.document
+        current = access and access.metadata == metadata and monotonic() < access.deadline
+        if op == "approve_document":
+            review_id = params["review_id"]
+            if not (
+                current
+                and access.review_id
+                and isinstance(review_id, str)
+                and re.fullmatch("[0-9a-f]{32}", review_id)
+                and secrets.compare_digest(access.review_id, review_id)
+            ):
+                return {"status": "review_changed"}
+            self.document = DocumentAccess(metadata, owner, monotonic() + DOCUMENT_SECONDS, None)
+            return {"status": "approved", "expires_within_seconds": DOCUMENT_SECONDS}
+        if not current or access.review_id is not None:
+            return {
+                "status": "document_approval_required",
+                "instruction": "Ask the owner to review this ID in their private console. "
+                "Never run the approval command yourself.",
+            }
+        if params.get("offset", 0) != access.offset:
+            return {"status": "invalid_offset"}
+        # Clear first so errors, expiry during decryption and the final chunk revoke access.
+        self.document = None
+        result = documents.read_document_chunk(**params)
+        if monotonic() >= access.deadline:
+            return {"status": "document_approval_required"}
+        if result.get("next_offset") is not None:
+            access.offset = result["next_offset"]
+            self.document = access
+        return result
+
     async def dispatch(self, op, params):
         await self.expire()
         try:
             if op == "archive_status":
                 return records.status()
+            if op in {"remember_medical_context", "recall_medical_context"}:
+                from . import medical_memory
+
+                if op == "remember_medical_context" and params.keys() == {"topic", "summary"}:
+                    return medical_memory.remember_medical_context(**params)
+                if op == "recall_medical_context" and not params.keys() - {"topic"}:
+                    return medical_memory.recall_medical_context(**params)
+                return {"status": "invalid_input"}
             if op == "review_referrals":
                 from . import referrals
 
                 if params.keys() - {"offset", "limit", "as_of"}:
                     return {"status": "invalid_input"}
                 return await asyncio.to_thread(referrals.review_referrals, **params)
-            if op in {"list_documents", "read_document_chunk"}:
+            if op in {"document_review", "approve_document", "read_document_chunk"}:
+                return self._document(op, params)
+            if op == "list_documents":
                 from . import documents
 
-                if op == "list_documents" and not params.keys() - {"section", "offset", "limit"}:
+                if not params.keys() - {"section", "offset", "limit"}:
                     return documents.list_documents(**params)
-                if (
-                    op == "read_document_chunk"
-                    and "document_id" in params
-                    and not params.keys() - {"document_id", "offset", "size"}
-                ):
-                    return documents.read_document_chunk(**params)
                 return {"status": "invalid_input"}
             if op in {"labs", "record", "appointments"}:
                 params = params.copy()

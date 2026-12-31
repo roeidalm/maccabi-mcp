@@ -1,0 +1,10 @@
+[Unit]
+Description=Local root-only socket for private lab requests
+[Socket]
+ListenStream=/run/maccabi-profile-relay-%i.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+RemoveOnStop=true
+[Install]
+WantedBy=sockets.target

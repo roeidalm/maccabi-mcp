@@ -1,0 +1,12 @@
+[Unit]
+Description=Isolated public directory lookup socket
+[Socket]
+ListenStream=/run/maccabi-catalog-query.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=maccabi-lookups
+Accept=yes
+MaxConnections=3
+RemoveOnStop=true
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,39 @@
+[Unit]
+Description=Paired private worker MCP
+After=maccabi-peer-list.service maccabi-profile-relay@%i.socket maccabi-profile@%i.service
+Requires=maccabi-catalog-query.socket maccabi-profile-relay@%i.socket maccabi-peer-list.service
+PartOf=maccabi-peer-list.service
+[Service]
+User=reader-%i
+Group=reader-%i
+SupplementaryGroups=maccabi-peers maccabi-lookups
+BindReadOnlyPaths=/run/maccabi-peer-list:/run/maccabi-peers
+EnvironmentFile=/etc/maccabi-relay/config
+EnvironmentFile=/etc/maccabi-profiles/%i/dot.conf
+Environment=MACCABI_RUN_DIR=/run/maccabi-profile-%i
+Environment=DOT_TRUST=/etc/maccabi-relay-keys/%i/worker.json
+InaccessiblePaths=-/run/maccabi-mcp -/run/maccabi-profile-%i/owner.sock -/var/lib/maccabi-profile-%i
+ExecStart=/opt/maccabi-mcp/.venv/bin/python -IB /opt/maccabi-relay/gateway.py
+WorkingDirectory=/opt/maccabi-relay
+StandardOutput=null
+StandardError=null
+Restart=on-failure
+RestartSec=5
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/run/maccabi-mcp/owner.sock -/run/maccabi-dispatch.sock -/etc/default/maccabi-mcp -/etc/maccabi-mcp -/var/lib/maccabi-mcp -/run/tailscale -/etc/maccabi-profiles
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SocketBindDeny=any
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+LimitCORE=0

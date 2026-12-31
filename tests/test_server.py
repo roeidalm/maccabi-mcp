@@ -20,8 +20,12 @@ async def test_no_authorization_or_general_browser_tools():
     tools = {t.name: t for t in await create_server().list_tools()}
     assert set(tools) == {
         "search_doctors",
+        "search_laboratories",
+        "laboratory_details",
         "session_status",
         "archive_status",
+        "remember_medical_context",
+        "recall_medical_context",
         "sync_records",
         "find_lab_results",
         "list_documents",
@@ -37,12 +41,16 @@ async def test_no_authorization_or_general_browser_tools():
         "action_status",
     }
     public = create_server(public_only=True)
-    assert {t.name for t in await public.list_tools()} == {"search_doctors"}
+    assert {t.name for t in await public.list_tools()} == {
+        "search_doctors",
+        "search_laboratories",
+        "laboratory_details",
+    }
     assert "session_status" not in public.instructions
     assert "1Password" not in public.instructions
     for name, tool in tools.items():
         assert tool.annotations.readOnlyHint is not (
-            name.startswith("prepare_") or name == "sync_records"
+            name.startswith("prepare_") or name in {"sync_records", "remember_medical_context"}
         )
         assert tool.outputSchema["type"] == "object"
         assert not set(tool.inputSchema["properties"]) & {"file", "url", "password", "otp", "token"}
@@ -62,10 +70,16 @@ async def test_directory_runs_without_owner_service(monkeypatch, tmp_path, publi
 async def test_stdio_end_to_end(tmp_path):
     path = tmp_path / "synthetic.csv"
     path.write_text("name,date,value\nB12,2024-01-02,200\nB12,2025-01-02,250\n")
+    path.chmod(0o600)
+    tmp_path.chmod(0o700)
     server = StdioServerParameters(
         command=sys.executable,
         args=["-m", "maccabi_mcp.cli", "serve"],
-        env={"MACCABI_RUN_DIR": str(tmp_path / "missing"), "MACCABI_LABS_FILE": str(path)},
+        env={
+            "MACCABI_RUN_DIR": str(tmp_path / "missing"),
+            "MACCABI_LABS_FILE": str(path),
+            "MACCABI_ALLOW_LABS_FILE": "1",
+        },
     )
     async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
         await client.initialize()
@@ -116,6 +130,8 @@ async def test_socket_boundaries(daemon):
     assert (await ipc.request("logout", owner=True))["status"] == "closed"
     for target, op in (
         ("tools.sock", "approve"),
+        ("tools.sock", "approve_document"),
+        ("tools.sock", "document_review"),
         ("owner.sock", "labs"),
         ("tools.sock", "login"),
     ):
@@ -243,3 +259,32 @@ async def test_attachment_resume_and_skips(monkeypatch):
     assert show[-1] == {"status": "login_required", "resume_from": 1, "saved": 1}
     assert await cli.run_attachments("visits", show[-1]["resume_from"]) == 2
     assert show[-1]["skipped"] == 1 and show[-1]["status"] == "partial"
+
+
+async def test_export_private_file_opt_in(tmp_path, monkeypatch):
+    path = tmp_path / "synthetic.csv"
+    tmp_path.chmod(0o700)
+    path.write_text("name,date,value\nB12,2024-01-02,200\n")
+    path.chmod(0o600)
+    monkeypatch.setenv("MACCABI_LABS_FILE", str(path))
+    monkeypatch.delenv("MACCABI_GROUP_ACCESS", raising=False)
+    monkeypatch.delenv("MACCABI_ALLOW_LABS_FILE", raising=False)
+    instance = create_server()
+
+    async def status():
+        _, result = await instance.call_tool("find_lab_results", {"query": "B12", "source": "file"})
+        return result["status"]
+
+    assert await status() == "no_file_configured"
+    monkeypatch.setenv("MACCABI_ALLOW_LABS_FILE", "1")
+    assert await status() == "ok"
+    monkeypatch.setenv("MACCABI_GROUP_ACCESS", "1")
+    assert await status() == "no_file_configured"
+    monkeypatch.delenv("MACCABI_GROUP_ACCESS")
+    path.chmod(0o644)
+    assert await status() == "no_file_configured"
+    path.chmod(0o600)
+    link = tmp_path / "other.csv"
+    link.symlink_to(path)
+    monkeypatch.setenv("MACCABI_LABS_FILE", str(link))
+    assert await status() == "no_file_configured"

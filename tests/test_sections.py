@@ -660,3 +660,16 @@ async def test_lazy_cards_require_a_stable_prefix(page, monkeypatch):
             result = await task
             assert result["rows"] == ["First", "Second"] and result["pages"] == 2
         await page.evaluate("window.scrollTo(0,0)")
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<select aria-label="הצג פרטים של"><option>Example</option><option>Example</option></select>',
+        '<button aria-label="הצג פרטים של">Example</button>' * 2,
+        '<select aria-label="הצג פרטים של" multiple><option selected>Example</option></select>',
+    ],
+)
+async def test_ambiguous_legacy_profile_fails_closed(page, markup):
+    await page.set_content(markup)
+    assert await portal.active_profile(page) is None

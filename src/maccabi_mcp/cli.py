@@ -133,6 +133,29 @@ async def review():
     return int(state["status"] not in {"confirmed", "discarded"})
 
 
+async def approve_document(document_id: str | None):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("A private terminal is required for document approval.")
+    if document_id is None:
+        document_id = getpass("Document ID from list_documents (hidden): ").strip()
+    review = await owner("document_review", document_id=document_id)
+    if review["status"] != "review":
+        show(review)
+        return 1
+    review_id = review.pop("review_id")
+    show(review)
+    print(
+        "This grants any connected private client one sequential read of this original PDF "
+        "for up to 180 seconds. Contents may identify the patient and reach the client's model."
+    )
+    if input("Type APPROVE to allow this document, or Enter to decline: ") != "APPROVE":
+        show({"status": "declined"})
+        return 1
+    result = await owner("approve_document", document_id=document_id, review_id=review_id)
+    show(result)
+    return int(result["status"] != "approved")
+
+
 async def control(args):
     if args.command == "service":
         from .portal import Portal
@@ -165,6 +188,8 @@ async def control(args):
         return await authorize()
     elif args.command == "review":
         return await review()
+    elif args.command == "approve-document":
+        return await approve_document(args.document_id)
     else:
         show(await owner("logout") if args.command == "logout" else await request("status"))
     return 0
@@ -263,6 +288,8 @@ def main():
         "status",
     ):
         commands.add_parser(name)
+    document = commands.add_parser("approve-document", help="Approve one saved PDF read")
+    document.add_argument("document_id", nargs="?", help="Omit to paste the ID privately")
     sync = commands.add_parser("sync")
     sync.add_argument("--section", default="all", help="One medical section or all")
     files = commands.add_parser("sync-attachments", help="Save supported PDFs from visible records")

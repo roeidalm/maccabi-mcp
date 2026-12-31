@@ -1,0 +1,9 @@
+[Unit]
+Description=Private verified Hermes gateway only
+[Socket]
+ListenStream=/run/maccabi-dispatch-%i.sock
+SocketUser=maccabi-dispatch
+SocketMode=0600
+RemoveOnStop=true
+[Install]
+WantedBy=sockets.target

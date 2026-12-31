@@ -1,0 +1,18 @@
+[Unit]
+Description=Single public directory lookup
+[Service]
+User=maccabi-public
+Group=maccabi-public
+WorkingDirectory=/opt/maccabi-catalog
+Environment=LANG=C.UTF-8 HOME=/tmp
+ExecStart=/opt/maccabi-mcp/.venv/bin/python -IB /opt/maccabi-catalog/directory_call.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+InaccessiblePaths=-/run/maccabi-mcp -/run/maccabi-dispatch.sock -/etc/maccabi-mcp -/var/lib/maccabi-mcp -/run/tailscale -/etc/maccabi-relay-keys -/var/cache/maccabi-catalog
+RuntimeMaxSec=160
+UMask=0077
+LimitCORE=0

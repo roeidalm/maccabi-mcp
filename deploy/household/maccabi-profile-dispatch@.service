@@ -1,0 +1,24 @@
+[Unit]
+Description=Authenticated Hermes reader for an isolated household member
+Requires=maccabi-profile-dispatch@%i.socket
+After=maccabi-profile-dispatch@%i.socket maccabi-profile@%i.service
+[Service]
+User=reader-%i
+Group=reader-%i
+SupplementaryGroups=maccabi-routing
+EnvironmentFile=/etc/maccabi-dispatch.conf
+Environment=MC_MEMBER=%i
+Environment=MACCABI_RUN_DIR=/run/maccabi-profile-%i
+WorkingDirectory=/opt/maccabi-mcp
+ExecStart=/opt/maccabi-mcp/.venv/bin/python -IB /opt/maccabi-mcp/dispatcher/bridge.py
+UMask=0077
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+InaccessiblePaths=-/run/maccabi-mcp -/run/maccabi-profile-%i/owner.sock -/var/lib/maccabi-mcp -/var/lib/maccabi-profile-%i -/etc/maccabi-mcp -/etc/maccabi-profiles -/run/tailscale
+NoNewPrivileges=true
+LimitCORE=0
+StandardError=null
+StandardOutput=null
+KillMode=control-group

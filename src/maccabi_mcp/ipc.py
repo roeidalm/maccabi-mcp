@@ -24,6 +24,8 @@ OWNER = frozenset(
         "logout",
         "review",
         "approve",
+        "document_review",
+        "approve_document",
         "discard",
     }
 )
@@ -31,6 +33,8 @@ TOOLS = frozenset(
     {
         "status",
         "archive_status",
+        "remember_medical_context",
+        "recall_medical_context",
         "list_documents",
         "review_referrals",
         "read_document_chunk",

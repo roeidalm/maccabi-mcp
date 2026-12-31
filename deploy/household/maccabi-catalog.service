@@ -1,0 +1,27 @@
+[Unit]
+Description=Refresh public directory cache via public-only stdio
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=maccabi-public
+Group=maccabi-public
+WorkingDirectory=/opt/maccabi-catalog
+ExecStart=/opt/maccabi-mcp/.venv/bin/python -IB /opt/maccabi-catalog/directory_load.py
+CacheDirectory=maccabi-catalog
+CacheDirectoryMode=0755
+EnvironmentFile=/etc/maccabi-catalog.conf
+Environment=HOME=/tmp
+Environment=LANG=C.UTF-8
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/run/maccabi-mcp -/run/maccabi-dispatch.sock -/etc/maccabi-mcp -/var/lib/maccabi-mcp -/run/tailscale -/etc/maccabi-relay-keys
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+StandardOutput=null
+StandardError=null
+UMask=0077
+TimeoutStartSec=30min
+LimitCORE=0

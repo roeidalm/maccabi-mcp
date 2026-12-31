@@ -328,6 +328,7 @@ def test_chunk_bounds(store, params):
 async def test_only_current_index_authorizes_chunks_even_with_valid_blob(store):
     key, data = indexed()
     p = portal.Portal()
+    await grant(p, key)
     reply = await p.dispatch("read_document_chunk", {"document_id": key, "size": 10})
     assert reply["next_offset"] == 10
     assert base64.b64decode(reply["base64"]) == pdf()[:10]
@@ -375,7 +376,11 @@ async def test_private_mcp_chunking_over_service_socket(store, monkeypatch):
     payload = pdf(b"synthetic" * 12000)
     key, _ = indexed(payload)
     public = create_server(public_only=True)
-    assert {t.name for t in await public.list_tools()} == {"search_doctors"}
+    assert {t.name for t in await public.list_tools()} == {
+        "search_doctors",
+        "search_laboratories",
+        "laboratory_details",
+    }
     server = create_server()
     monkeypatch.delenv("MACCABI_GROUP_ACCESS", raising=False)
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
@@ -394,6 +399,16 @@ async def test_private_mcp_chunking_over_service_socket(store, monkeypatch):
                 await asyncio.sleep(0.05)
             _, listing = await server.call_tool("list_documents", {"section": "visits"})
             assert listing["documents"][0]["document_id"] == key
+            _, denied = await server.call_tool("read_document_chunk", {"document_id": key})
+            assert denied["status"] == "document_approval_required" and "base64" not in denied
+            assert (await ipc.request("approve_document", document_id=key))[
+                "status"
+            ] == "unsupported"
+            review = await ipc.request("document_review", owner=True, document_id=key)
+            approved = await ipc.request(
+                "approve_document", owner=True, document_id=key, review_id=review["review_id"]
+            )
+            assert approved["status"] == "approved"
             chunks = []
             offset = 0
             while offset is not None:
@@ -408,7 +423,118 @@ async def test_private_mcp_chunking_over_service_socket(store, monkeypatch):
                 assert len(chunks) <= 2
             assert len(chunks[0]) == 96 * 1024
             assert b"".join(chunks) == payload
+            _, denied = await server.call_tool("read_document_chunk", {"document_id": key})
+            assert denied["status"] == "document_approval_required"
         finally:
             if service.returncode is None:
                 service.terminate()
                 await asyncio.wait_for(service.wait(), 5)
+
+
+async def grant(service, key):
+    op = {"document_id": key}
+    review = await service.dispatch("document_review", op)
+    assert review["status"] == "review"
+    assert "base64" not in review and "private-member" not in str(review)
+    assert (await service.dispatch("read_document_chunk", op))[
+        "status"
+    ] == "document_approval_required"
+    params = {**op, "review_id": review["review_id"]}
+    assert (await service.dispatch("approve_document", params))["status"] == "approved"
+    assert (await service.dispatch("approve_document", params))["status"] == "review_changed"
+
+
+async def test_pdf_scope_and_revocation(store, monkeypatch):
+    key, data = indexed()
+    other = documents.save_pdf(pdf(b"other"))
+    data["documents"][other] = data["documents"][key]
+    archive.save(data)
+    service = portal.Portal()
+    now = 42
+    monkeypatch.setattr(portal, "monotonic", lambda: now)
+    params = {"document_id": key}
+    await grant(service, key)
+    denied = await service.dispatch("read_document_chunk", {"document_id": other})
+    assert denied["status"] == "document_approval_required"
+    assert "base64" not in denied
+    chunk = await service.dispatch("read_document_chunk", {**params, "size": 5})
+    assert chunk["next_offset"] == 5
+    assert (await service.dispatch("read_document_chunk", params))["status"] == "invalid_offset"
+    now += 180
+    assert (await service.dispatch("read_document_chunk", {**params, "offset": 5}))[
+        "status"
+    ] == "document_approval_required"
+    await grant(service, key)
+    await service.dispatch("logout", {})
+    assert (await service.dispatch("read_document_chunk", params))[
+        "status"
+    ] == "document_approval_required"
+    await grant(service, key)
+    await grant(service, other)
+    assert (await service.dispatch("read_document_chunk", params))[
+        "status"
+    ] == "document_approval_required"
+    assert (await service.dispatch("read_document_chunk", {"document_id": other}))["status"] == "ok"
+
+
+async def test_document_authorization_terminal_and_exact_review(store, monkeypatch):
+    from maccabi_mcp import cli
+
+    key, _ = indexed()
+    service = portal.Portal()
+
+    async def owner(op, **args):
+        return await service.dispatch(op, args)
+
+    monkeypatch.setattr(cli, "owner", owner)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    with pytest.raises(ValueError):
+        await cli.approve_document(key)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "no")
+    assert await cli.approve_document(key) == 1
+    params = {"document_id": key}
+    assert (await service.dispatch("read_document_chunk", params))[
+        "status"
+    ] == "document_approval_required"
+    monkeypatch.setattr("builtins.input", lambda _: "APPROVE")
+    assert await cli.approve_document(key) == 0
+    assert (await service.dispatch("read_document_chunk", params))["status"] == "ok"
+
+
+async def test_pdf_access_bound_to_original_archive_member(store):
+    key, data = indexed()
+    service = portal.Portal()
+    await grant(service, key)
+    archive.save({**data, "profile": "changed"})
+    params = {"document_id": key}
+    denied = await service.dispatch("read_document_chunk", params)
+    assert denied["status"] == "document_approval_required"
+    archive.save(data)
+    denied = await service.dispatch("read_document_chunk", params)
+    assert denied["status"] == "document_approval_required"
+
+
+async def test_pdf_owner_prompt_and_expired_review(store, monkeypatch):
+    from maccabi_mcp import cli
+
+    key, _ = indexed()
+    service = portal.Portal()
+    now = 1
+    monkeypatch.setattr(portal, "monotonic", lambda: now)
+
+    async def owner(op, **kwargs):
+        nonlocal now
+        if op == "approve_document":
+            now += 181
+        return await service.dispatch(op, kwargs)
+
+    monkeypatch.setattr(cli, "owner", owner)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(cli, "getpass", lambda _: key)
+    monkeypatch.setattr("builtins.input", lambda _: "APPROVE")
+    assert await cli.approve_document(None) == 1
+    denied = await service.dispatch("read_document_chunk", {"document_id": key})
+    assert denied["status"] == "document_approval_required"
