@@ -91,6 +91,19 @@ uv run --no-sync playwright install chromium
 
 `read_record` מקבל פרמטר `section`. האפשרויות הניסיוניות הן `appointments`, `referrals`, `prescriptions`, `medications`, `vaccines`, `visits`, `doctor_requests`, `certificates`, `commitments`, `reimbursements`, `imaging` ו־`allergies`. מוחזרות רק שורות נראות שאפשר לשייך למסך. אין פתיחה אוטומטית של קבצים מצורפים או עיון בכל דפי ההיסטוריה.
 
+## הגנה לפני פרסום
+
+בכל עותק פיתוח מלא, התקינו Python 3.11 ומעלה ו־[Gitleaks](https://github.com/gitleaks/gitleaks/releases) בגרסה 8.30.1. אחרי סקירת קוד ההתקנה הריצו משורש המאגר את הפקודות הבאות.
+
+```sh
+tools/install-privacy-guard.sh
+python3 -IB tools/test_privacy_push.py -v
+```
+
+ההתקנה שומרת עותק מקומי של הבדיקה ב־Git. הריצו אותה שוב לאחר עדכון מנגנון ההגנה. הבדיקות יוצרות נתונים בדויים ודוחפות אותם רק למאגרים מקומיים זמניים.
+
+הבדיקה המקומית יכולה לעצור דחיפה לפני העברת הקומיטים. GitHub Actions בודק את התוכן לאחר ההעברה. ראו [הגדרות פרטיות, טיפול בחסימה ומגבלות](SECURITY.md#publication-guard).
+
 ## פיתוח
 
 ```sh

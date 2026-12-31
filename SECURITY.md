@@ -15,3 +15,15 @@ Each experimental daemon serves one verified profile. A [household deployment](d
 - Do not share records, OTPs, request URLs, identifiers, screenshots, session files or browser captures in issues or pull requests. Report suspected vulnerabilities privately to the maintainer using GitHub private reporting where available. Reproduce with synthetic data only.
 
 The public code contains no hosted service, analytics, default credentials or patient fixtures from live accounts.
+
+## Publication guard
+
+Run `tools/install-privacy-guard.sh` in each trusted clone. It installs a copy of the scanner and a [pre-push hook](https://git-scm.com/docs/githooks#_pre_push) under Git's common directory. Old branches remain protected. Installation refuses unrelated hooks and custom hook paths. Reinstall after reviewing updates to the scanner.
+
+- The hook scans all reachable versions for every outgoing tip, including merge parents, intermediate commits, filenames, author and tag metadata, and destination ref names. Run `python3 -IB tools/privacy_guard.py` to check HEAD manually. Uncommitted files are outside the scan.
+- Gitleaks runs offline with its built-in rules. Additional checks cover credentials, email, phone and ID patterns, labeled patient data, private addresses and hostnames, personal filesystem paths and high-risk files. Exceptions are restricted to individual previously reviewed lines. Test directories receive the same checks as source files.
+- For additional private names or host fragments, store one literal per line in a user-owned UTF-8 file outside the repository with permissions 0600. Set `git config --local privacyguard.termsFile "/absolute/path/to/private-list"`. Keep the file out of Git and avoid entering credentials or medical records in it. CI has no access to these terms.
+- Use a complete clone. Incomplete scans, unsupported objects, files over 8 MiB, lines over 16,384 characters or more than 256 MiB of unique objects in one scan block the operation. The scanner creates temporary, owner-only local files and removes them on normal exit. Use a trusted machine.
+- On rejection, inspect the reported object privately. Use `git rev-list --objects --all` locally to locate a blob by its abbreviated object ID. Avoid sharing the output. Remove sensitive material from every affected unpublished commit before retrying. A later deletion leaves earlier versions intact. Revoke or rotate any real credentials that may have left your control.
+
+The [workflow](.github/workflows/privacy.yml) runs for pushes, pull requests and merge groups. On pull requests the scanner comes from the base commit. The job has read-only repository access. It reports failure after upload. A required status check can gate merging if configured in repository settings. Other clones, web edits and clients that skip Git hooks can bypass local protection. Pattern matching cannot guarantee that arbitrary prose contains no personal information. Review the complete change before publishing.

@@ -1,0 +1,54 @@
+name: Privacy guard
+
+on:
+  push:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    name: Privacy guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          lfs: false
+          submodules: false
+
+      - name: Install verified Gitleaks CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -m 700 privacy-bin
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            --output privacy-bin/cli.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  privacy-bin/cli.tar.gz' | sha256sum --check
+          tar -xzf privacy-bin/cli.tar.gz -C privacy-bin gitleaks
+          echo "$RUNNER_TEMP/privacy-bin" >> "$GITHUB_PATH"
+
+      - name: Check all reachable commits, tags and file versions
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          scanner=tools/privacy_guard.py
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            [[ "$BASE_SHA" =~ ^[a-f0-9]{40}$ ]]
+            scanner="$RUNNER_TEMP/guard.py"
+            git show "$BASE_SHA:tools/privacy_guard.py" > "$scanner"
+          fi
+          python3 -IB "$scanner" --ci
+
+      - name: Prove that synthetic leaks cannot reach a disposable Git remote
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: python3 -IB tools/test_privacy_push.py -v

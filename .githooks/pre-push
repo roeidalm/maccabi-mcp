@@ -1,0 +1,6 @@
+#!/bin/sh
+# maccabi-mcp privacy guard. Installed beside a stable copy of the scanner.
+set -eu
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+export PATH
+exec python3 -IB "$(dirname "$0")/../tools/privacy_guard.py" --pre-push
