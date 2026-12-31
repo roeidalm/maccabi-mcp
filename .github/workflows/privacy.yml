@@ -49,6 +49,6 @@ jobs:
           fi
           python3 -IB "$scanner" --ci
 
-      - name: Prove that synthetic leaks cannot reach a disposable Git remote
+      - name: Test clinical data, personal information and secret blocking in local Git repositories
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         run: python3 -IB tools/test_privacy_push.py -v

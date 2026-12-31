@@ -1,5 +1,6 @@
-"""Exercise the actual pre-push hook against disposable local repositories."""
+"""Exercise both Git hooks and the CI scanner against disposable local repositories."""
 
+import json
 import os
 import secrets
 import shutil
@@ -22,6 +23,31 @@ def national_id():
     products = [d * (1 + i % 2) for i, d in enumerate(digits)]
     checksum = sum(p // 10 + p % 10 for p in products)
     return "".join(map(str, [*digits, -checksum % 10]))
+
+
+def sample(*parts, separator=" "):
+    """Keep complete record fragments out of the tracked test source."""
+    return separator.join(map(str, parts))
+
+
+def clinical_samples():
+    """Compose fictitious records at runtime, without names or account identifiers."""
+    number = secrets.randbelow(90) + 10
+    decimal = f"{number}.{secrets.randbelow(10)}"
+    condition = sample("מצב", "בדוי")
+    return {
+        "English lab with units": sample("Glucose", decimal, "mg/dL"),
+        "English lab without units": sample("HbA1c", decimal, separator=": "),
+        "Hebrew lab with units": sample("גלוקוז", decimal, "מ״ג/ד״ל"),
+        "Hebrew lab without units": sample("המוגלובין", decimal, separator=": "),
+        "English diagnostic field": sample("Diagnosis", "Fictional condition", separator=": "),
+        "Hebrew diagnostic field": sample("אבחנה", condition, separator=": "),
+        "medication dose": sample("Metformin", number, "mg", "twice daily"),
+        "referral text": sample("הפניה", "לבדיקת", "דם"),
+        "personal medical note": sample(sample("אוב", "חנתי", separator=""), "עם", condition),
+        "first person": sample("יש", "לי", "אלרגיה", "בדויה"),
+        "free text": sample("I have", "asthma", "in this fictional example"),
+    }
 
 
 class PrivacyPushTests(unittest.TestCase):
@@ -86,10 +112,13 @@ class PrivacyPushTests(unittest.TestCase):
 
     def blocked(self, value, ref="refs/heads/main"):
         before = self.refs()
+        tip = self.git("rev-parse", ref).decode().strip()
         output = self.git("push", "origin", ref, rejected=True)
         self.assertTrue(value.encode() not in output, "Hook disclosed a private fixture")
         self.assertTrue(b"Privacy guard blocked" in output, "Expected privacy rejection")
         self.assertEqual(self.refs(), before)
+        # A failed ref update alone would not prove that the object stayed local.
+        self.git("--git-dir", str(self.remote), "cat-file", "-e", tip, rejected=True)
         return output
 
     def test_clean_push(self):
@@ -174,6 +203,74 @@ class PrivacyPushTests(unittest.TestCase):
         self.git("commit", "-m", "Remove draft")
         self.assertTrue(b"Privacy guard blocked" in self.check_ci(1, value))
 
+    def blocked_by_both(self, marker):
+        # Check CI first so a missed detection cannot contaminate the next push fixture.
+        self.assertTrue(b"Privacy guard blocked" in self.check_ci(1, marker))
+        self.blocked(marker)
+
+    def test_clinical_text_without_identity(self):
+        for kind, value in clinical_samples().items():
+            with self.subTest(kind=kind):
+                self.git("reset", "--hard", "refs/remotes/origin/main")
+                self.commit("draft.txt", (value + "\n").encode())
+                self.blocked_by_both(value)
+
+    def test_structured_clinical_data_without_identity(self):
+        number = secrets.randbelow(90) + 10
+        lab = {"test": "Glucose", "result": number, "unit": "mg/dL"}
+        observation = {
+            "resourceType": sample("Obser", "vation", separator=""),
+            "status": "final",
+            "valueQuantity": {"value": number, "unit": lab["unit"]},
+        }
+        for kind, payload, marker in (
+            ("lab", json.dumps(lab), lab["test"]),
+            ("FHIR", json.dumps(observation, indent=2), observation["resourceType"]),
+            ("nested test", json.dumps([{"items": [lab]}], indent=2), lab["test"]),
+            ("pasted export", "Example\n" + json.dumps(lab), lab["test"]),
+            ("escaped field", json.dumps({sample("אב", "חנה", separator=""): "בדוי"}), "u05"),
+        ):
+            with self.subTest(kind=kind):
+                self.git("reset", "--hard", "refs/remotes/origin/main")
+                self.commit("data.json", payload.encode())
+                self.blocked_by_both(marker)
+
+    def test_split_clinical_field(self):
+        marker = "fictional-" + secrets.token_hex(4)
+        self.commit("draft.md", sample("Diagnosis", marker, separator=":\n").encode())
+        self.blocked_by_both(marker)
+
+    def test_clinical_commit_message(self):
+        result = sample("תוצאת", "בדיקת", "הדם", "שלי:", secrets.randbelow(90) + 10)
+        self.git("commit", "--allow-empty", "-F", "-", stdin=result.encode())
+        self.blocked_by_both(result)
+
+    def test_clinical_export_filename_only(self):
+        filename = sample("lab", "results", "export", separator="_") + ".json"
+        self.commit(filename, b"{}\n")
+        self.blocked_by_both(filename)
+
+    def test_removed_clinical_history(self):
+        value = clinical_samples()["English lab with units"]
+        self.commit("draft.txt", value.encode())
+        self.git("rm", "draft.txt")
+        self.git("commit", "-m", "Remove draft")
+        self.blocked_by_both(value)
+
+    def test_public_clinical_documentation(self):
+        # Both text and JSON must still work for generic public API documentation.
+        guide = (
+            "Search the public directory for doctors or laboratories.\n"
+            "Lab reports may show glucose in mg/dL or HbA1c as a percentage.\n"
+            "The interface describes diagnoses, medication doses and referrals.\n"
+            "אפשר לחפש בדיקות דם, הפניות ותוצאות מעבדה לפי שם הבדיקה.\n"
+        )
+        self.commit("guide.md", guide.encode())
+        self.commit("data.json", json.dumps({"fields": ["test", "result", "unit"]}).encode())
+        self.check_ci(0)
+        self.git("push", "origin", "refs/heads/main")
+        self.assertEqual(self.refs(), b"refs/heads/main " + self.git("rev-parse", "HEAD"))
+
     def test_missing_scanner_fails_closed(self):
         path = self.work.parent / "bin"
         path.mkdir()
@@ -203,13 +300,9 @@ class PrivacyPushTests(unittest.TestCase):
         self.git("commit", "--allow-empty", "-F", "-", stdin=marker.encode())
         self.blocked(marker)
 
-    def test_installed_hook_protects_old_branches_and_local_terms(self):
+    def install_hooks(self):
         self.git("config", "--unset", "core.hooksPath")
-        marker = "internal" + secrets.token_hex(8)
-        terms = self.work.parent / "terms"
-        terms.write_text(marker)
-        terms.chmod(0o600)
-        self.git("config", "--local", "privacyguard.termsfile", str(terms))
+        shutil.copy2(ROOT / ".githooks/pre-commit", self.work / ".githooks/pre-commit")
         self.git("add", ".githooks", "tools")
         self.git("commit", "-m", "Install privacy checks")
         result = subprocess.run(
@@ -221,9 +314,44 @@ class PrivacyPushTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(result.returncode, 0)
+
+    def test_installed_pre_commit_uses_index_and_rejects_private_data(self):
+        self.install_hooks()
+        before = self.git("rev-parse", "HEAD")
+        draft = self.work / "README.md"
+        clean = "Public reference manual.\n"
+        values = [
+            clinical_samples()["Hebrew lab without units"],
+            private_email(),
+            "ghp" + "_" + secrets.token_hex(18),
+        ]
+        for value in values:
+            draft.write_text(value)
+            self.git("add", "README.md")
+            draft.write_text(clean)
+            output = self.git("commit", "-m", "Update guide", rejected=True)
+            self.assertIn(b"Privacy guard blocked", output)
+            self.assertTrue(value.encode() not in output)
+            self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.git("add", "README.md")
+        draft.write_text(private_email())
+        self.git("commit", "-m", "Publish only the staged version")
+        self.assertTrue(self.git("show", "HEAD:README.md") == clean.encode())
+        self.git("push", "origin", "main")
+
+    def test_installed_hook_protects_old_branches_and_local_terms(self):
+        marker = "internal" + secrets.token_hex(8)
+        terms = self.work.parent / "terms"
+        terms.write_text(marker)
+        terms.chmod(0o600)
+        self.git("config", "--local", "privacyguard.termsfile", str(terms))
+        self.install_hooks()
         self.git("checkout", "-b", "old", "HEAD^")
         self.assertFalse((self.work / ".githooks/pre-push").exists())
-        self.commit("README.md", marker.upper().encode())
+        # Seed a disposable commit to exercise the *installed pre-push* hook independently.
+        (self.work / "README.md").write_bytes(marker.upper().encode())
+        self.git("add", "README.md")
+        self.git("commit", "--no-verify", "-m", "Add fixture")
         self.assertTrue(b"local private term" in self.blocked(marker.upper(), "refs/heads/old"))
 
     def test_multiple_refs_are_atomic_on_rejection(self):
